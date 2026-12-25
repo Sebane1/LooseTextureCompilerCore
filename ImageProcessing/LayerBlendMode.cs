@@ -16,6 +16,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         Lighten = 9,
         Difference = 10,
         Exclusion = 11,
+        Add = 12,
     }
 
     public static class LayerBlendModeNames {
@@ -32,6 +33,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             "Lighten",
             "Difference",
             "Exclusion",
+            "Add",
         };
 
         public static string GetName(int mode) {
@@ -54,6 +56,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             "Keeps the lighter of the base or blend color per channel.",
             "Absolute difference between base and blend colors.",
             "Similar to difference, but lower contrast.",
+            "Purely additive, saturating to white on bright bases.",
         };
 
         public static string GetDescription(int mode) {

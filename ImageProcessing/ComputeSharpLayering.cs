@@ -348,6 +348,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             if (BlendMode == 9) return Hlsl.Max(b, t); // Lighten
             if (BlendMode == 10) return Hlsl.Abs(b - t); // Difference
             if (BlendMode == 11) return b + t - 2.0f * b * t; // Exclusion
+            if (BlendMode == 12) return Hlsl.Min(1.0f, b + t); // Add
             return t; // Normal
         }
 

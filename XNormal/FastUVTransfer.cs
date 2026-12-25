@@ -25,6 +25,9 @@ namespace FFXIVLooseTextureCompiler
         public static List<Tuple<string, string>> relalaToAsymLalaBatch = new List<Tuple<string, string>>();
         public static List<Tuple<string, string>> asymLalaToRelalaBatch = new List<Tuple<string, string>>();
 
+        /// <summary>Cross-layout sheet conversions queued as (input, output, fromSpace, toSpace) tuples.</summary>
+        public static List<Tuple<string, string, string, string>> sheetBatch = new List<Tuple<string, string, string, string>>();
+
         public class ModularTransferJob
         {
             public string SourceMesh { get; set; }
@@ -169,7 +172,10 @@ namespace FFXIVLooseTextureCompiler
         {
             foreach (var item in gen3ToBiboBatch) Gen3ToBibo(item.Item1, item.Item2);
             foreach (var item in biboToGen3Batch) BiboToGen3(item.Item1, item.Item2);
-            foreach (var item in biboToTbseBatch) PerformModularTransfer("bibo", "tbse", item.Item1, item.Item2, "bibo_to_tbse_transfer.tif");
+            // Cross-sex routes use the body transfer maps because there are no TBSE meshes to bake.
+            foreach (var item in biboToTbseBatch) ConvertSheet(item.Item1, item.Item2, "bibo", "tbse");
+            foreach (var item in tbseToBiboBatch) ConvertSheet(item.Item1, item.Item2, "tbse", "bibo");
+            foreach (var item in sheetBatch) ConvertSheet(item.Item1, item.Item2, item.Item3, item.Item4);
             foreach (var item in gen2ToBiboBatch) Gen2ToBibo(item.Item1, item.Item2);
             foreach (var item in gen2ToGen3Batch) Gen2ToGen3(item.Item1, item.Item2);
 
@@ -210,6 +216,7 @@ namespace FFXIVLooseTextureCompiler
             biboToGen2Batch.Clear();
             biboToGen3Batch.Clear();
             biboToTbseBatch.Clear();
+            tbseToBiboBatch.Clear();
             gen3ToGen2Batch.Clear();
             gen3ToBiboBatch.Clear();
             gen2ToBiboBatch.Clear();
@@ -222,6 +229,7 @@ namespace FFXIVLooseTextureCompiler
             otopopToAsymLalaBatch.Clear();
             relalaToAsymLalaBatch.Clear();
             asymLalaToRelalaBatch.Clear();
+            sheetBatch.Clear();
             modularBatch.Clear();
         }
 
@@ -289,39 +297,7 @@ namespace FFXIVLooseTextureCompiler
 
         public static void Gen2ToBibo(string inputImage, string outputImage)
         {
-            // Gen2→Bibo is a simple horizontal mirror: the 2048x4096 gen2 body
-            // becomes a 4096x4096 bibo body by mirroring left↔right.
-            using (Bitmap source = TexIO.ResolveBitmap(inputImage))
-            {
-                if (source == null) return;
-                int srcW = source.Width;
-                int srcH = source.Height;
-                int halfW = (srcW == srcH) ? srcW / 2 : srcW;
-                int outW = halfW * 2;
-                int outH = srcH;
-                var leftRect = new System.Drawing.Rectangle(0, 0, halfW, srcH);
-                using (Bitmap leftHalf = new Bitmap(halfW, srcH, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
-                {
-                    using (Graphics gTemp = Graphics.FromImage(leftHalf))
-                    {
-                        gTemp.DrawImage(source, new System.Drawing.Rectangle(0, 0, halfW, srcH), leftRect, System.Drawing.GraphicsUnit.Pixel);
-                    }
-                    using (Bitmap flipped = (Bitmap)leftHalf.Clone())
-                    {
-                        flipped.RotateFlip(RotateFlipType.RotateNoneFlipX);
-                        using (Bitmap result = new Bitmap(outW, outH, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
-                        {
-                            using (Graphics g = Graphics.FromImage(result))
-                            {
-                                g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-                                g.DrawImage(leftHalf, outW / 2, 0, halfW, srcH);
-                                g.DrawImage(flipped, 0, 0, halfW, srcH);
-                            }
-                            TexIO.SaveBitmap(result, outputImage);
-                        }
-                    }
-                }
-            }
+            ExpandMirroredSheet(inputImage, outputImage);
         }
 
         public static void Gen2ToGen3(string inputImage, string outputImage)
@@ -371,6 +347,279 @@ namespace FFXIVLooseTextureCompiler
             PerformTransfer(inputImage, outputImage, "asymlala_to_relala_transfer.tif", XNormal.AsymLalaToRelala);
         }
 
+        public static List<Tuple<string, string>> tbseToBiboBatch = new List<Tuple<string, string>>();
+
+        public static bool EnableCrossSexConversion { get; set; } = true;
+
+        /// <summary>Whether exactly one side of the pair is a men's layout (tbse or vanillamale).</summary>
+        public static bool IsCrossSexPair(string fromSpace, string toSpace)
+        {
+            static bool IsMens(string s) =>
+                string.Equals(s, "tbse", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(s, "vanillamale", StringComparison.OrdinalIgnoreCase);
+            return IsMens(fromSpace) != IsMens(toSpace);
+        }
+
+        /// <summary>The doubled-space counterpart of a layout, of which a mirrored space is one half.</summary>
+        private static string DoubledSpaceOf(string space)
+        {
+            if (string.Equals(space, "gen2", StringComparison.OrdinalIgnoreCase)) return "bibo";
+            if (string.Equals(space, "vanillamale", StringComparison.OrdinalIgnoreCase)) return "tbse";
+            return space?.ToLowerInvariant();
+        }
+
+        /// <summary>Whether the layout is a mirrored one-sided space.</summary>
+        private static bool IsMirroredSpace(string space)
+            => string.Equals(space, "gen2", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(space, "vanillamale", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>The transfer maps joining two doubled spaces in order, or null when no route exists.</summary>
+        private static List<string> MapHops(string fromDoubled, string toDoubled)
+        {
+            static bool Is(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+            if (Is(fromDoubled, toDoubled)) return new List<string>();
+            if ((Is(fromDoubled, "bibo") && (Is(toDoubled, "gen3") || Is(toDoubled, "tbse")))
+                || (Is(toDoubled, "bibo") && (Is(fromDoubled, "gen3") || Is(fromDoubled, "tbse"))))
+                return new List<string> { $"{fromDoubled}_to_{toDoubled}_transfer.tif" };
+            if (Is(fromDoubled, "gen3") && Is(toDoubled, "tbse"))
+                return new List<string> { "gen3_to_bibo_transfer.tif", "bibo_to_tbse_transfer.tif" };
+            if (Is(fromDoubled, "tbse") && Is(toDoubled, "gen3"))
+                return new List<string> { "tbse_to_bibo_transfer.tif", "bibo_to_gen3_transfer.tif" };
+            return null;
+        }
+
+        /// <summary>Whether a route exists between two layout spaces, ignoring whether its maps are on disk.</summary>
+        public static bool CanConvertSheet(string fromSpace, string toSpace)
+        {
+            if (string.IsNullOrEmpty(fromSpace) || string.IsNullOrEmpty(toSpace)) return false;
+            if (string.Equals(fromSpace, toSpace, StringComparison.OrdinalIgnoreCase)) return false;
+            string from = DoubledSpaceOf(fromSpace);
+            string to = DoubledSpaceOf(toSpace);
+            if (from == null || to == null) return false;
+            return MapHops(from, to) != null;
+        }
+
+        /// <summary>Finds a body transfer map under the known resource bases, or null.</summary>
+        private static string FindBodyTransferMap(string transferMapFilename, string modDirectoryHint = null)
+        {
+            foreach (string baseDir in GlobalPathStorage.GetResourceBaseCandidates(modDirectoryHint))
+            {
+                string path = Path.Combine(baseDir, "res", "fastuvtransfer", "body", transferMapFilename);
+                if (FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(path))
+                {
+                    GlobalPathStorage.OriginalBaseDirectory = baseDir;
+                    return path;
+                }
+            }
+            return null;
+        }
+
+        /// <summary>Locates a body transfer map by file name under the known resource bases, or null.</summary>
+        public static string FindBodyTransferMapFile(string transferMapFilename, string modDirectoryHint = null)
+            => FindBodyTransferMap(transferMapFilename, modDirectoryHint);
+
+        /// <summary>Whether the layout is a mirrored one-sided space (gen2 or vanillamale).</summary>
+        public static bool IsMirroredLayout(string space) => IsMirroredSpace(space);
+
+        /// <summary>
+        /// The transfer map files joining two layout spaces after normalising mirrored spaces to their
+        /// doubled counterparts, empty for pure affine pairs and null when no route exists.
+        /// </summary>
+        public static List<string> GetTransferMapRoute(string fromSpace, string toSpace)
+        {
+            if (string.IsNullOrEmpty(fromSpace) || string.IsNullOrEmpty(toSpace)) return null;
+            string from = DoubledSpaceOf(fromSpace);
+            string to = DoubledSpaceOf(toSpace);
+            if (from == null || to == null) return null;
+            return MapHops(from, to);
+        }
+
+        /// <summary>
+        /// Applies one body transfer map to a file, returning false and writing nothing when the map is absent.
+        /// </summary>
+        private static bool ApplyBodyMapFile(string inputPath, string outputPath, string transferMapFilename)
+        {
+            string mapPath = FindBodyTransferMap(transferMapFilename);
+            if (mapPath == null)
+            {
+                if (string.Equals(transferMapFilename, TbseTransferMaps.BiboToTbseFile, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(transferMapFilename, TbseTransferMaps.TbseToBiboFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    TbseTransferMaps.RaiseMapsMissing(transferMapFilename);
+                }
+                else
+                {
+                    System.Diagnostics.Debug.WriteLine($"[FastUVTransfer] Transfer map missing: {transferMapFilename}");
+                }
+                return false;
+            }
+
+            if (UVTransferMap.UseGPUAcceleration)
+            {
+                try
+                {
+                    if (ComputeSharpUVTransfer.TransferFile(inputPath, outputPath, mapPath)) return true;
+                }
+                catch (Exception e)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[FastUVTransfer] GPU map apply failed for {transferMapFilename}: {e.Message}");
+                }
+            }
+
+            using (Bitmap sourceTexture = TexIO.ResolveBitmap(inputPath))
+            {
+                if (sourceTexture == null) return false;
+                using (Bitmap result = UVTransferMap.ApplyTransferMap(sourceTexture, mapPath))
+                {
+                    TexIO.SaveBitmap(result, outputPath);
+                }
+            }
+            return true;
+        }
+
+        /// <summary>Expands one-sided art into a doubled sheet with the art in the right half and its mirror in the left.</summary>
+        public static void ExpandMirroredSheet(string inputImage, string outputImage)
+        {
+            using (Bitmap source = TexIO.ResolveBitmap(inputImage))
+            {
+                if (source == null) return;
+                using (Bitmap result = ExpandMirroredSheet(source))
+                {
+                    if (result != null) TexIO.SaveBitmap(result, outputImage);
+                }
+            }
+        }
+
+        /// <summary>The in-memory expansion behind the file variant, with the caller owning the result.</summary>
+        public static Bitmap ExpandMirroredSheet(Bitmap source)
+        {
+            if (source == null) return null;
+            int srcW = source.Width;
+            int srcH = source.Height;
+            // Square sheets carry the content in the left half, taller ones use the full width.
+            int halfW = (srcW == srcH) ? srcW / 2 : srcW;
+            int outW = halfW * 2;
+            int outH = srcH;
+            var leftRect = new System.Drawing.Rectangle(0, 0, halfW, srcH);
+            using (Bitmap content = new Bitmap(halfW, srcH, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (Graphics gTemp = Graphics.FromImage(content))
+                {
+                    gTemp.DrawImage(source, new System.Drawing.Rectangle(0, 0, halfW, srcH), leftRect, System.Drawing.GraphicsUnit.Pixel);
+                }
+                using (Bitmap flipped = (Bitmap)content.Clone())
+                {
+                    flipped.RotateFlip(RotateFlipType.RotateNoneFlipX);
+                    Bitmap result = new Bitmap(outW, outH, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    using (Graphics g = Graphics.FromImage(result))
+                    {
+                        g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(content, outW / 2, 0, halfW, srcH);
+                        g.DrawImage(flipped, 0, 0, halfW, srcH);
+                    }
+                    return result;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Carries art between body layout spaces, returning false and writing nothing when the route
+        /// is unknown or a needed map is absent.
+        /// </summary>
+        public static bool ConvertSheet(string inputImage, string outputImage, string fromSpace, string toSpace)
+        {
+            if (string.IsNullOrEmpty(inputImage) || string.IsNullOrEmpty(outputImage)) return false;
+            if (string.IsNullOrEmpty(fromSpace) || string.IsNullOrEmpty(toSpace)) return false;
+            if (string.Equals(fromSpace, toSpace, StringComparison.OrdinalIgnoreCase)) return true;
+
+            string from = DoubledSpaceOf(fromSpace);
+            string to = DoubledSpaceOf(toSpace);
+            if (from == null || to == null) return false;
+
+            if (!EnableCrossSexConversion && IsCrossSexPair(fromSpace, toSpace)) return false;
+
+            List<string> hops = MapHops(from, to);
+            if (hops == null) return false;
+
+            string workDir = outputImage.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase)
+                ? Path.GetTempPath()
+                : (Path.GetDirectoryName(outputImage) ?? Path.GetTempPath());
+            string fileStem = Path.GetFileNameWithoutExtension(outputImage);
+            var temps = new List<string>();
+            string work = inputImage;
+            try
+            {
+                if (IsMirroredSpace(fromSpace))
+                {
+                    string expanded = Path.Combine(workDir, $"{fileStem}_expand_tmp.png");
+                    ExpandMirroredSheet(inputImage, expanded);
+                    temps.Add(expanded);
+                    work = expanded;
+                }
+
+                int hop = 0;
+                foreach (string map in hops)
+                {
+                    string next = Path.Combine(workDir, $"{fileStem}_hop{hop}_tmp.png");
+                    hop++;
+                    if (!ApplyBodyMapFile(work, next, map)) return false;
+                    temps.Add(next);
+                    work = next;
+                }
+
+                if (IsMirroredSpace(toSpace))
+                {
+                    // A mirrored space is only the right half of its doubled counterpart.
+                    using (Bitmap sheet = TexIO.ResolveBitmap(work))
+                    {
+                        if (sheet == null) return false;
+                        TexIO.SaveBitmap(ImageManipulation.CutInHalf(sheet), outputImage);
+                    }
+                }
+                else if (!string.Equals(work, inputImage, StringComparison.OrdinalIgnoreCase))
+                {
+                    using (Bitmap sheet = TexIO.ResolveBitmap(work))
+                    {
+                        if (sheet == null) return false;
+                        TexIO.SaveBitmap(sheet, outputImage);
+                    }
+                }
+                return true;
+            }
+            finally
+            {
+                foreach (string temp in temps)
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                }
+            }
+        }
+
+        public static void BiboToTbse(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "bibo", "tbse");
+        public static void TbseToBibo(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "tbse", "bibo");
+        public static void Gen3ToTbse(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "gen3", "tbse");
+        public static void TbseToGen3(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "tbse", "gen3");
+        public static void Gen2ToTbse(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "gen2", "tbse");
+        public static void TbseToGen2(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "tbse", "gen2");
+        public static void BiboToVanillaMale(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "bibo", "vanillamale");
+        public static void VanillaMaleToBibo(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "vanillamale", "bibo");
+        public static void TbseToVanillaMale(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "tbse", "vanillamale");
+        public static void VanillaMaleToTbse(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "vanillamale", "tbse");
+        public static void Gen3ToVanillaMale(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "gen3", "vanillamale");
+        public static void VanillaMaleToGen3(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "vanillamale", "gen3");
+        public static void Gen2ToVanillaMale(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "gen2", "vanillamale");
+        public static void VanillaMaleToGen2(string inputImage, string outputImage) => ConvertSheet(inputImage, outputImage, "vanillamale", "gen2");
+
+        /// <summary>Whether an internal game path is a TBSE body texture rather than a plain vanilla one.</summary>
+        private static bool IsTbseBodyPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string lower = path.ToLowerInvariant();
+            return lower.Contains("tbse")
+                || lower.Contains("_b_d") || lower.Contains("_b_n")
+                || lower.Contains("_b_m") || lower.Contains("_b_s") || lower.Contains("_b_base");
+        }
+
         public static bool GenerateBasedOnSourceBody(string internalPath, string inputPath, string outputPath)
         {
             bool wasHandled = true;
@@ -386,12 +635,22 @@ namespace FFXIVLooseTextureCompiler
             {
                 if (outputPath.Contains("gen2")) gen3ToGen2Batch.Add(new Tuple<string, string>(inputPath, outputPath));
                 else if (outputPath.Contains("bibo")) gen3ToBiboBatch.Add(new Tuple<string, string>(inputPath, outputPath));
+                else if (outputPath.Contains("tbse")) sheetBatch.Add(Tuple.Create(inputPath, outputPath, "gen3", "tbse"));
+                else wasHandled = false;
+            }
+            else if (IsTbseBodyPath(internalPath))
+            {
+                // TBSE paths also contain "obj/body", so this branch must precede the generic gen2 one.
+                if (outputPath.Contains("bibo")) tbseToBiboBatch.Add(new Tuple<string, string>(inputPath, outputPath));
+                else if (outputPath.Contains("gen3")) sheetBatch.Add(Tuple.Create(inputPath, outputPath, "tbse", "gen3"));
+                else if (outputPath.Contains("gen2")) sheetBatch.Add(Tuple.Create(inputPath, outputPath, "tbse", "gen2"));
                 else wasHandled = false;
             }
             else if (internalPath.Contains("body"))
             {
                 if (outputPath.Contains("bibo")) gen2ToBiboBatch.Add(new Tuple<string, string>(inputPath, outputPath));
                 else if (outputPath.Contains("gen3")) gen2ToGen3Batch.Add(new Tuple<string, string>(inputPath, outputPath));
+                else if (outputPath.Contains("tbse")) sheetBatch.Add(Tuple.Create(inputPath, outputPath, "gen2", "tbse"));
                 else wasHandled = false;
             }
             else if (internalPath.Contains("skin_otopop") || internalPath.Contains("v01_c1101b0001_g"))

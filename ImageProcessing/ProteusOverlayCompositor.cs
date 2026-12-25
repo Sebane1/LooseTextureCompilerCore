@@ -386,7 +386,6 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing
                         // Check if this is likely a proteus normal map that needs blue channel correction
                         // This addresses the core issue where imported normal maps lack proper blue channel set to 255
                         CorrectNormalMapBlueChannel(bitmap);
-                        bitmap.Save($"C:\\Users\\stel9\\Pictures\\{Guid.NewGuid().ToString()}_test.png", ImageFormat.Png);
                     }
                 }
                 return bitmap;
@@ -500,7 +499,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing
             public string EmissiveMemoryPath { get; set; }
             public System.Numerics.Vector4 DefaultTint { get; set; } = System.Numerics.Vector4.One;
             public System.Numerics.Vector4 DefaultEmissiveTint { get; set; }
-            public string NormalMemoryPath { get; internal set; }
+            public string NormalMemoryPath { get; set; }
 
             public void Dispose()
             {
@@ -587,11 +586,13 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing
                 string diffMem = $"memory:\\proteus_{cacheKeyPrefix}_d";
                 TexIO.SaveMemoryBitmap(bakedDiffuse, diffMem);
 
-                string normMem = $"memory:\\proteus_{cacheKeyPrefix}_n";
-                TexIO.SaveMemoryBitmap(normal, normMem);
+                if (normal != null)
+                {
+                    string normMem = $"memory:\\proteus_{cacheKeyPrefix}_n";
+                    TexIO.SaveMemoryBitmap(normal, normMem);
+                    result.NormalMemoryPath = normMem;
+                }
                 result.DiffuseMemoryPath = diffMem;
-                result.NormalMemoryPath = normMem;
-                normal.Dispose();
                 bakedDiffuse.Dispose();
 
                 return result;

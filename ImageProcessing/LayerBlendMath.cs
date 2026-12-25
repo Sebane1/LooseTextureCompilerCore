@@ -60,6 +60,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                     return Math.Abs(b - t);
                 case (int)LayerBlendMode.Exclusion:
                     return b + t - 2f * b * t;
+                case (int)LayerBlendMode.Add:
+                    return Math.Min(1f, b + t);
                 default:
                     return t;
             }
