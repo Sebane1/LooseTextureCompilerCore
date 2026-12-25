@@ -14,6 +14,13 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         /// <summary>Total disk budget for cached entries with least-recently-used eviction.</summary>
         public static long BudgetBytes { get; set; } = 4L * 1024 * 1024 * 1024;
 
+        private static long _hits;
+        private static long _misses;
+        private static long _stores;
+        public static long HitCount => System.Threading.Interlocked.Read(ref _hits);
+        public static long MissCount => System.Threading.Interlocked.Read(ref _misses);
+        public static long StoreCount => System.Threading.Interlocked.Read(ref _stores);
+
         private static string _cacheDirectory;
         private static readonly object _gate = new object();
         private static readonly ConcurrentDictionary<string, long> _entrySizes = new ConcurrentDictionary<string, long>();
@@ -71,15 +78,24 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             }
 
             (int Width, int Height, byte[] Pixels) hit = TryRead(entryPath);
-            if (hit.Pixels != null) return hit;
+            if (hit.Pixels != null) {
+                System.Threading.Interlocked.Increment(ref _hits);
+                return hit;
+            }
 
             object gate = _decodeGates.GetOrAdd(entryPath, _ => new object());
             lock (gate) {
                 hit = TryRead(entryPath);
-                if (hit.Pixels != null) return hit;
+                if (hit.Pixels != null) {
+                    System.Threading.Interlocked.Increment(ref _hits);
+                    return hit;
+                }
 
+                System.Threading.Interlocked.Increment(ref _misses);
                 (int Width, int Height, byte[] Pixels) decoded = decode();
-                if (decoded.Pixels != null && decoded.Width > 0 && decoded.Height > 0) TryWrite(entryPath, decoded);
+                if (decoded.Pixels != null && decoded.Width > 0 && decoded.Height > 0) {
+                    if (TryWrite(entryPath, decoded)) System.Threading.Interlocked.Increment(ref _stores);
+                }
                 return decoded;
             }
         }
@@ -116,7 +132,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             }
         }
 
-        private static void TryWrite(string entryPath, (int Width, int Height, byte[] Pixels) decoded) {
+        private static bool TryWrite(string entryPath, (int Width, int Height, byte[] Pixels) decoded) {
             string tempPath = entryPath + "." + Guid.NewGuid().ToString("n") + ".tmp";
             try {
                 Directory.CreateDirectory(CacheDirectory);
@@ -136,10 +152,12 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                     if (isNew) _residentBytes += size;
                 }
                 EvictIfNeeded();
+                return true;
             } catch {
                 try {
                     if (File.Exists(tempPath)) File.Delete(tempPath);
                 } catch { }
+                return false;
             }
         }
 

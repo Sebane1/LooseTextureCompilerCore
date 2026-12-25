@@ -170,6 +170,7 @@ namespace FFXIVLooseTextureCompiler
         public static Bitmap AsymLalaToRelala(Bitmap inputImage) => PerformTransfer(inputImage, "asymlala_to_relala_transfer.tif");
         public static void ProcessBatches()
         {
+            var batchSw = System.Diagnostics.Stopwatch.StartNew();
             // Warm the decode cache for every queued transfer input before the batches run.
             foreach (var item in gen3ToBiboBatch) DecodePrefetcher.Enqueue(item.Item1);
             foreach (var item in biboToGen3Batch) DecodePrefetcher.Enqueue(item.Item1);
@@ -210,6 +211,7 @@ namespace FFXIVLooseTextureCompiler
 
             foreach (var item in modularBatch) PerformModularTransfer(item.SourceMesh, item.TargetMesh, item.Input, item.Output);
 
+            var cutSw = System.Diagnostics.Stopwatch.StartNew();
             foreach (var item in biboToGen2Batch)
             {
                 while (!FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(item.Item1))
@@ -227,7 +229,11 @@ namespace FFXIVLooseTextureCompiler
                 }
                 TexIO.SaveBitmap(ImageManipulation.CutInHalf(TexIO.ResolveBitmap(preBakedFile)), item.Item2);
             }
+            cutSw.Stop();
+            PerfLog.Line($"gen2Cut loops biboToGen2={biboToGen2Batch.Count} gen3ToGen2={gen3ToGen2Batch.Count} {cutSw.ElapsedMilliseconds}ms");
 
+            batchSw.Stop();
+            PerfLog.Line($"ProcessBatches total {batchSw.ElapsedMilliseconds}ms");
             ClearBatches();
         }
 

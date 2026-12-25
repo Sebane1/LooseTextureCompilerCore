@@ -34,6 +34,15 @@ namespace FFXIVLooseTextureCompiler.Export {
             return 0;
         }
 
+        /// <summary>Returns the total physical memory in bytes.</summary>
+        public static ulong GetTotalPhysicalMemoryBytes() {
+            var stat = new MEMORYSTATUSEX();
+            if (GlobalMemoryStatusEx(stat)) {
+                return stat.ullTotalPhys;
+            }
+            return 0;
+        }
+
         /// <summary>
         /// Calculates the maximum number of safe concurrent threads based on available RAM,
         /// assuming roughly 640MB (0.625 GB) is used per thread.
@@ -61,13 +70,15 @@ namespace FFXIVLooseTextureCompiler.Export {
         }
 
         /// <summary>
-        /// Scales cache entry counts with available RAM so low-memory machines keep smaller caches.
+        /// Scales cache entry counts with free machine RAM so a busy machine keeps smaller caches.
         /// </summary>
-        public static int GetAdaptiveCacheEntries(int defaultEntries) {
+        public static int GetAdaptiveCacheEntries() {
             ulong availableBytes = GetAvailablePhysicalMemoryBytes();
-            if (availableBytes == 0) return defaultEntries;
+            if (availableBytes == 0) availableBytes = GetTotalPhysicalMemoryBytes();
+            if (availableBytes == 0) return 16;
             double availableGb = availableBytes / (1024.0 * 1024.0 * 1024.0);
-            return Math.Clamp((int)Math.Floor(availableGb), 2, defaultEntries);
+            // Two entries per GB of free RAM mirrors the free/8 byte budget at roughly 32 MB per entry.
+            return Math.Clamp((int)Math.Floor(availableGb * 2.0), 8, 128);
         }
     }
 }

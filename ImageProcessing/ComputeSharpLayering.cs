@@ -855,7 +855,22 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         private static System.Collections.Concurrent.ConcurrentDictionary<string, byte> _invalidatedPaths = new();
         private static System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _lastAccess = new();
         // Cache depth scales with available RAM so low-memory machines keep smaller caches.
-        private static int MAX_CACHE_SIZE => FFXIVLooseTextureCompiler.Export.MemoryHelper.GetAdaptiveCacheEntries(15);
+        // Sampled once per session so a growing export heap cannot shrink the limit mid-run.
+        private static readonly object _cacheLimitLock = new object();
+        private static int _cacheEntryLimit;
+        private static int MAX_CACHE_SIZE {
+            get {
+                if (_cacheEntryLimit == 0) {
+                    lock (_cacheLimitLock) {
+                        if (_cacheEntryLimit == 0) _cacheEntryLimit = Math.Max(1, FFXIVLooseTextureCompiler.Export.MemoryHelper.GetAdaptiveCacheEntries());
+                    }
+                }
+                return _cacheEntryLimit;
+            }
+        }
+
+        /// <summary>Session-frozen cache entry limit shared with the export bitmap caches.</summary>
+        public static int CacheEntryLimit => MAX_CACHE_SIZE;
 
         private static readonly object _gpuLock = new object();
 
@@ -864,9 +879,23 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             return _cpuPixelCache.ContainsKey(path) && !_invalidatedPaths.ContainsKey(path);
         }
 
+        /// <summary>Core DLC assets stay resident preferentially over project assets when trimming.</summary>
+        private static bool IsCoreAsset(string path) {
+            if (string.IsNullOrEmpty(path) || path.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase)) return false;
+            string root = LooseTextureCompilerCore.GlobalPathStorage.OriginalBaseDirectory;
+            if (!string.IsNullOrEmpty(root) && path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return true;
+            if (path.Contains("\\res\\textures\\", StringComparison.OrdinalIgnoreCase)) return true;
+            if (path.StartsWith("chara\\", StringComparison.OrdinalIgnoreCase) || path.StartsWith("chara/", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        private static int EvictionRank(System.Collections.Generic.KeyValuePair<string, System.DateTime> kvp) {
+            return IsCoreAsset(kvp.Key) ? 1 : 0;
+        }
+
         public static void AuditVram() {
             if (_vramCache.Count > MAX_CACHE_SIZE) {
-                var oldest = System.Linq.Enumerable.ToList(System.Linq.Enumerable.Select(System.Linq.Enumerable.Take(System.Linq.Enumerable.OrderBy(_lastAccess, kvp => kvp.Value), _vramCache.Count - MAX_CACHE_SIZE), kvp => kvp.Key));
+                var oldest = System.Linq.Enumerable.ToList(System.Linq.Enumerable.Select(System.Linq.Enumerable.Take(System.Linq.Enumerable.OrderBy(_lastAccess, EvictionRank).ThenBy(kvp => kvp.Value), _vramCache.Count - MAX_CACHE_SIZE), kvp => kvp.Key));
                 foreach (var path in oldest) {
                     if (_vramCache.TryRemove(path, out var entry)) {
                         lock (_gpuLock) {
@@ -878,7 +907,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                 }
             }
             if (_cpuPixelCache.Count > MAX_CACHE_SIZE) {
-                var oldest = System.Linq.Enumerable.ToList(System.Linq.Enumerable.Select(System.Linq.Enumerable.Take(System.Linq.Enumerable.OrderBy(_lastAccess, kvp => kvp.Value), _cpuPixelCache.Count - MAX_CACHE_SIZE), kvp => kvp.Key));
+                var oldest = System.Linq.Enumerable.ToList(System.Linq.Enumerable.Select(System.Linq.Enumerable.Take(System.Linq.Enumerable.OrderBy(_lastAccess, EvictionRank).ThenBy(kvp => kvp.Value), _cpuPixelCache.Count - MAX_CACHE_SIZE), kvp => kvp.Key));
                 foreach (var path in oldest) {
                     _cpuPixelCache.TryRemove(path, out _);
                     _lastAccess.TryRemove(path, out _);
@@ -956,6 +985,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                 _cachedPing = null;
                 _cachedPong = null;
                 _cachedResultBuffer = null;
+                // Next session resamples the entry limit against current free RAM.
+                _cacheEntryLimit = 0;
             }
             ReleaseStampResources();
         }
@@ -987,6 +1018,15 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                 return result;
 
             result.IsPhysicalFile = !path.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase);
+
+            // RAM-first underlay tier serves export underlays without churning the pixel cache.
+            if (result.IsPhysicalFile && UnderlayCache.TryGet(path, out byte[] underlayPixels, out int underlayWidth, out int underlayHeight)) {
+                result.CacheHit = true;
+                result.Pixels = underlayPixels;
+                result.Width = underlayWidth;
+                result.Height = underlayHeight;
+                return result;
+            }
 
             // Fast path: if file is in CPU pixel cache and not invalidated, return cached pixels
             if (FFXIVLooseTextureCompiler.PathOrganization.UniversalTextureSetCreator.UseMemoryCache) {

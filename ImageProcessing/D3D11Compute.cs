@@ -692,6 +692,11 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
         public int Count => _byKey.Count;
         public long ResidentBytes { get { long t = 0; foreach (var v in _byKey.Values) t += v.Bytes; return t; } }
 
+        private long _hits;
+        private long _misses;
+        public long HitCount => System.Threading.Interlocked.Read(ref _hits);
+        public long MissCount => System.Threading.Interlocked.Read(ref _misses);
+
         public VramTextureCache(D3D11ComputeContext context, long budgetBytes = 0) {
             _context = context;
             _budgetBytes = budgetBytes > 0 ? budgetBytes : context.ComputeAdaptiveBudget();
@@ -701,8 +706,10 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
         public VramTexture GetOrUpload(string key, byte[] bgraPixels, int width, int height) {
             if (_byKey.TryGetValue(key, out VramTexture existing)) {
                 existing.LastAccessTicks = DateTime.UtcNow.Ticks;
+                System.Threading.Interlocked.Increment(ref _hits);
                 return existing;
             }
+            System.Threading.Interlocked.Increment(ref _misses);
             (ID3D11Texture2D textureRes, ID3D11ShaderResourceView srv, ID3D11UnorderedAccessView uav) = _context.CreateVramResources(bgraPixels, width, height);
             VramTexture texture = new VramTexture(key, textureRes, srv, uav, width, height);
             VramTexture stored = _byKey.GetOrAdd(key, texture);
@@ -724,6 +731,7 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
         public VramTexture Peek(string key) {
             if (_byKey.TryGetValue(key, out VramTexture texture)) {
                 texture.LastAccessTicks = DateTime.UtcNow.Ticks;
+                System.Threading.Interlocked.Increment(ref _hits);
                 return texture;
             }
             return null;
@@ -1267,6 +1275,19 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
         private static readonly Dictionary<(int, int), TransferSurfaces> _transferPool = new Dictionary<(int, int), TransferSurfaces>();
         private static readonly object _poolLock = new object();
 
+        /// <summary>Releases every static D3D11 resource so a plugin reload does not leak VRAM.</summary>
+        public static void Shutdown() {
+            lock (_lock) {
+                ClearPools();
+                foreach (VramTexture map in _uvMapCache.Values) map?.Dispose();
+                _uvMapCache.Clear();
+                _layerCache?.Dispose();
+                _layerCache = null;
+                _context?.Dispose();
+                _context = null;
+            }
+        }
+
         /// <summary>Disposes every pooled working surface so the next call allocates fresh ones.</summary>
         public static void ClearPools() {
             lock (_poolLock) {
@@ -1356,6 +1377,7 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
 
             MergeSurfaces surfaces = null;
             string pinnedKey = null;
+            var mergeSw = System.Diagnostics.Stopwatch.StartNew();
             try {
                 lock (_poolLock) {
                     var key = (width, height);
@@ -1444,6 +1466,8 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                 lock (_gpuLock) {
                     finalBytes = _context.Readback(result);
                 }
+                mergeSw.Stop();
+                PerfLog.Line($"d3d11 merge {width}x{height} paths={paths.Count} {mergeSw.ElapsedMilliseconds}ms layerHits={_layerCache?.HitCount ?? 0} layerMisses={_layerCache?.MissCount ?? 0}");
                 return BgraToBitmap(finalBytes, width, height);
             } finally {
                 if (surfaces != null) {
@@ -1791,6 +1815,8 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
         /// <summary>Runs the bitmap-free file transfer mirroring the ComputeSharp TransferFile host logic.</summary>
         public static bool TransferFile(string inputPath, string outputPath, string transferMapPath, bool useBilinear = true) {
             if (!EnsureInitialized()) return false;
+            var transferSw = System.Diagnostics.Stopwatch.StartNew();
+            var loadSw = System.Diagnostics.Stopwatch.StartNew();
             string ext = System.IO.Path.GetExtension(inputPath).ToLowerInvariant();
             if (ext == ".tex" || ext == ".dds" || ext == ".ltct") return false;
 
@@ -1823,10 +1849,16 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                 srcPixels = cachedPixels;
             }
 
+            loadSw.Stop();
+            var mapSw = System.Diagnostics.Stopwatch.StartNew();
             VramTexture map = GetUvMap(transferMapPath);
+            mapSw.Stop();
             int destWidth = map.Width;
             int destHeight = map.Height;
+            var coreSw = System.Diagnostics.Stopwatch.StartNew();
             byte[] resultPixels = TransferCore(srcPixels, srcWidth, srcHeight, map, useBilinear);
+            coreSw.Stop();
+            var saveSw = System.Diagnostics.Stopwatch.StartNew();
 
             if (outputPath.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase)) {
                 var memFile = new FFXIVLooseTextureCompiler.ImageProcessing.TexIO.MemoryFile();
@@ -1854,6 +1886,9 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                     }
                 }
             }
+            saveSw.Stop();
+            transferSw.Stop();
+            PerfLog.Line($"transfer {System.IO.Path.GetFileName(inputPath)}: load={loadSw.ElapsedMilliseconds} map={mapSw.ElapsedMilliseconds} core={coreSw.ElapsedMilliseconds} save={saveSw.ElapsedMilliseconds} total={transferSw.ElapsedMilliseconds}ms bilinear={useBilinear}");
             return true;
         }
 

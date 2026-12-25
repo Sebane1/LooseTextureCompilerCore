@@ -89,7 +89,7 @@ namespace FFXIVLooseTextureCompiler
 
         private void AddToBitmapCache(ConcurrentDictionary<string, Bitmap> cache, string key, Bitmap bitmap)
         {
-            if (cache.Count >= MemoryHelper.GetAdaptiveCacheEntries(15))
+            if (cache.Count >= ComputeSharpLayering.CacheEntryLimit)
             {
                 string firstKey = cache.Keys.First();
                 if (cache.TryRemove(firstKey, out Bitmap old) && old != null) old.Dispose();
@@ -179,6 +179,8 @@ namespace FFXIVLooseTextureCompiler
             {
                 if (key.StartsWith(path + "|", StringComparison.OrdinalIgnoreCase)) _hashCache.TryRemove(key, out _);
             }
+            // VFS data changed, so the file hash memo for this path is stale too.
+            LooseTextureCompilerCore.LtcUtility.InvalidateFileHashCache(path);
         }
 
         public ulong CreateHash(string path)
@@ -1309,6 +1311,7 @@ namespace FFXIVLooseTextureCompiler
         private bool NormalLogic(TextureSet textureSet, string normalDiskPath, bool skipTexExport)
         {
             bool outputGenerated = false;
+            var nlogicSw = System.Diagnostics.Stopwatch.StartNew();
             // Non-playable items (minions, etc.): skip all normal generation/merging.
             // Just convert the normal PNG straight to .tex with no processing.
             if (textureSet.NotAPlayableItem)
@@ -1319,7 +1322,9 @@ namespace FFXIVLooseTextureCompiler
                 }
                 return !string.IsNullOrEmpty(textureSet.FinalNormal);
             }
+            var skinToneSw = System.Diagnostics.Stopwatch.StartNew();
             List<SkinToneSuppressionLayer> skinToneSuppression = BuildSkinToneSuppression(textureSet);
+            long skinToneMs = skinToneSw.ElapsedMilliseconds;
             if (!string.IsNullOrEmpty(textureSet.FinalNormal) && !string.IsNullOrEmpty(textureSet.InternalNormalPath))
             {
                 if (_generateNormals && !textureSet.IgnoreNormalGeneration && !string.IsNullOrEmpty(textureSet.FinalBase))
@@ -1408,6 +1413,7 @@ namespace FFXIVLooseTextureCompiler
                     }
                 }
             }
+            PerfLog.Line($"nlogic {textureSet.TextureSetName} total={nlogicSw.ElapsedMilliseconds}ms skinTone={skinToneMs}ms");
             if (skipTexExport && outputGenerated)
             {
                 OnProgressChange?.Invoke(this, EventArgs.Empty);
@@ -1540,12 +1546,15 @@ namespace FFXIVLooseTextureCompiler
             string normalCorrection = "", string alphaOverride = "", bool modifier = false, bool invertAlpha = false, bool dontInvertAlphaOverride = false,
             List<SkinToneSuppressionLayer> skinToneSuppression = null)
         {
+            var gateSw = System.Diagnostics.Stopwatch.StartNew();
             while (MemoryHelper.GetMaxSafeThreadsBasedOnRAM() <= _activeExportThreads)
             {
                 await Task.Delay(250);
             }
             Interlocked.Increment(ref _activeExportThreads);
             await _exportSemaphore.WaitAsync();
+            gateSw.Stop();
+            if (gateSw.ElapsedMilliseconds > 0) PerfLog.Line($"tex-gate wait {gateSw.ElapsedMilliseconds}ms threads={_activeExportThreads} file={Path.GetFileName(outputFile)}");
             try
             {
                 byte[] data = new byte[0];
@@ -1568,6 +1577,7 @@ namespace FFXIVLooseTextureCompiler
                         bool actualUseGpu = !(isNormalMap);
 
                         System.Diagnostics.Stopwatch fullSw = System.Diagnostics.Stopwatch.StartNew();
+                        if (!string.IsNullOrEmpty(layeringImage)) UnderlayCache.Warm(Path.Combine(_basePath, layeringImage));
                         switch (exportType)
                         {
                             case ExportType.None:
@@ -2623,6 +2633,59 @@ namespace FFXIVLooseTextureCompiler
 
 
 
+        private static readonly ConcurrentDictionary<string, (int Width, int Height)> _baselineDimCache = new ConcurrentDictionary<string, (int Width, int Height)>();
+
+        /// <summary>Probes canvas dimensions from a baseline texture, caching physical file results by identity.</summary>
+        private (int Width, int Height) ProbeBaselineDimensions(string baselinePath) {
+            string cacheKey = baselinePath;
+            bool cacheable = !baselinePath.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase);
+            if (cacheable) {
+                try {
+                    var fi = new FileInfo(baselinePath);
+                    if (!fi.Exists) return (0, 0);
+                    cacheKey = baselinePath + "|" + fi.LastWriteTimeUtc.Ticks + "|" + fi.Length;
+                } catch {
+                    cacheable = false;
+                }
+            }
+            if (cacheable && _baselineDimCache.TryGetValue(cacheKey, out (int Width, int Height) hit) && (hit.Width > 0 || hit.Height > 0)) return hit;
+
+            int width = 0;
+            int height = 0;
+            if (baselinePath.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase)) {
+                if (FFXIVLooseTextureCompiler.ImageProcessing.TexIO.VirtualFileSystem.TryGetValue(baselinePath, out FFXIVLooseTextureCompiler.ImageProcessing.TexIO.MemoryFile memFile)) {
+                    width = memFile.Width;
+                    height = memFile.Height;
+                }
+            } else if (baselinePath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)) {
+                try {
+                    using (var stream = new FileStream(baselinePath, FileMode.Open, FileAccess.Read)) {
+                        var scratch = global::Penumbra.LTCImport.Textures.PenumbraTexFileParser.Parse(stream);
+                        width = scratch.Meta.Width;
+                        height = scratch.Meta.Height;
+                    }
+                } catch { }
+            } else if (baselinePath.EndsWith(".ltct", StringComparison.OrdinalIgnoreCase)) {
+                try {
+                    using (var ltctImg = FFXIVLooseTextureCompiler.ImageProcessing.TexIO.OpenImageFromXOR(baselinePath)) {
+                        if (ltctImg != null) {
+                            width = ltctImg.Width;
+                            height = ltctImg.Height;
+                        }
+                    }
+                } catch { }
+            } else {
+                try {
+                    using (var img = System.Drawing.Image.FromFile(baselinePath)) {
+                        width = img.Width;
+                        height = img.Height;
+                    }
+                } catch { }
+            }
+            if (cacheable && (width > 0 || height > 0)) _baselineDimCache[cacheKey] = (width, height);
+            return (width, height);
+        }
+
         /// <summary>
         /// Raw-bytes variant of ExportTypeNone that bypasses GDI Bitmap entirely.
         /// Returns .tex bytes directly, or null if this path can't handle the request
@@ -2637,48 +2700,15 @@ namespace FFXIVLooseTextureCompiler
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
             string underlayPath = Path.Combine(_basePath, layeringImage);
+            UnderlayCache.Warm(underlayPath);
 
             var paths = new System.Collections.Generic.List<string> { underlayPath, inputFile };
-            int width = 4096;
-            int height = 4096;
 
             // Determine canvas dimensions from the underlay
             string baselinePath = FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(underlayPath) || underlayPath.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase) ? underlayPath : inputFile;
-            if (baselinePath.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase)) {
-                if (FFXIVLooseTextureCompiler.ImageProcessing.TexIO.VirtualFileSystem.TryGetValue(baselinePath, out FFXIVLooseTextureCompiler.ImageProcessing.TexIO.MemoryFile memFile)) {
-                    width = memFile.Width;
-                    height = memFile.Height;
-                }
-            } else if (baselinePath.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)) {
-                try {
-                    using (var stream = new FileStream(baselinePath, FileMode.Open, FileAccess.Read)) {
-                        var scratch = global::Penumbra.LTCImport.Textures.PenumbraTexFileParser.Parse(stream);
-                        width = scratch.Meta.Width;
-                        height = scratch.Meta.Height;
-                    }
-                } catch {}
-            } else if (baselinePath.EndsWith(".ltct", StringComparison.OrdinalIgnoreCase)) {
-                try {
-                    using (var ltctImg = FFXIVLooseTextureCompiler.ImageProcessing.TexIO.OpenImageFromXOR(baselinePath)) {
-                        if (ltctImg != null) {
-                            width = ltctImg.Width;
-                            height = ltctImg.Height;
-                        }
-                    }
-                } catch {}
-            } else {
-                try {
-                    using (var img = System.Drawing.Image.FromFile(baselinePath)) {
-                        width = img.Width;
-                        height = img.Height;
-                    }
-                } catch {}
-            }
-
-            if (width <= 0 || height <= 0) {
-                width = 4096;
-                height = 4096;
-            }
+            var (probeWidth, probeHeight) = ProbeBaselineDimensions(baselinePath);
+            int width = probeWidth > 0 ? probeWidth : 4096;
+            int height = probeHeight > 0 ? probeHeight : 4096;
             // Vanilla/gen2 body textures are 1:2 aspect ratio (e.g. 2048x4096).
             // If we detected a square canvas but the underlay is gen2 body, enforce 1:2.
             if (width == height && layeringImage.IndexOf("gen2", StringComparison.OrdinalIgnoreCase) >= 0
@@ -2697,6 +2727,7 @@ namespace FFXIVLooseTextureCompiler
             sw.Stop();
             _asyncBenchLog.Enqueue($"    [None Detail] RawGpuPath Setup={setupMs}ms, Composite={compositeMs}ms");
 
+            var encodeSw = System.Diagnostics.Stopwatch.StartNew();
             byte[] texData;
             if (exportBc7) {
                 // Swizzle BGRA → RGBA for RgbaBytesToTex
@@ -2710,6 +2741,8 @@ namespace FFXIVLooseTextureCompiler
                 // Uncompressed .tex stores BGRA directly, so the cancelling swizzles become one copy.
                 PenumbraTextureImporter.BgraBytesToTex(bgraPixels, outW, outH, out texData);
             }
+            encodeSw.Stop();
+            _asyncBenchLog.Enqueue($"    [None Detail] Encode={encodeSw.ElapsedMilliseconds}ms");
             return texData;
         }
 
