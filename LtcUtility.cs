@@ -10,7 +10,35 @@ namespace LooseTextureCompilerCore {
             }
         }
 
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _identifierCache = new System.Collections.Concurrent.ConcurrentDictionary<string, string>();
+
+        private static string FileIdentityOrNull(string path) {
+            if (string.IsNullOrEmpty(path) || path.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase)) return null;
+            try {
+                var info = new System.IO.FileInfo(path);
+                if (!info.Exists) return "";
+                return info.LastWriteTimeUtc.Ticks + "|" + info.Length;
+            } catch {
+                return null;
+            }
+        }
+
         public static string CreateIdentifier(string path, List<string> list) {
+            string pathIdentity = FileIdentityOrNull(path);
+            if (pathIdentity == null) return ComputeIdentifier(path, list);
+            string cacheKey = path + "|" + pathIdentity;
+            foreach (string value in list) {
+                string valueIdentity = FileIdentityOrNull(value);
+                if (valueIdentity == null) return ComputeIdentifier(path, list);
+                cacheKey += "|" + value + "|" + valueIdentity;
+            }
+            if (_identifierCache.TryGetValue(cacheKey, out string cached)) return cached;
+            string computed = ComputeIdentifier(path, list);
+            _identifierCache[cacheKey] = computed;
+            return computed;
+        }
+
+        private static string ComputeIdentifier(string path, List<string> list) {
             string values = path;
             string basePathHash = GetMD5HashFromFile(path);
             if (!string.IsNullOrEmpty(basePathHash)) {

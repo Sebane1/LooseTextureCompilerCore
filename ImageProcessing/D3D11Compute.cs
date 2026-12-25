@@ -894,6 +894,32 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
             }
         }
 
+        /// <summary>Compiles every known compute shader so the first dispatch does not pay for JIT.</summary>
+        public void WarmShaders() {
+            GetComputeShader(D3D11ShaderSources.LayerImages, "CSLayerImages");
+            GetComputeShader(D3D11ShaderSources.MergePingPongTinted, "CMergePingPong");
+            GetComputeShader(D3D11ShaderSources.Clear, "CClear");
+            GetComputeShader(D3D11ShaderSources.BoostAboveThreshold, "CBoostAboveThreshold");
+            GetComputeShader(D3D11ShaderSources.UvTransferWarp, "CUvTransferWarp");
+            GetComputeShader(D3D11ShaderSources.UvTransferHeal, "CUvTransferHeal");
+            GetComputeShader(D3D11ShaderSources.UvTransferDilate, "CUvTransferDilate");
+            GetComputeShader(D3D11ShaderSources.MergeAlphaToRGB, "CMergeAlphaToRGB");
+            GetComputeShader(D3D11ShaderSources.NormalMap, "CNormalMap");
+            GetComputeShader(D3D11ShaderSources.Invert, "CInvert");
+            GetComputeShader(D3D11ShaderSources.ExtractAlpha, "CExtractAlpha");
+            GetComputeShader(D3D11ShaderSources.ExtractRed, "CExtractRed");
+            GetComputeShader(D3D11ShaderSources.ExtractGreen, "CExtractGreen");
+            GetComputeShader(D3D11ShaderSources.ExtractBlue, "CExtractBlue");
+            GetComputeShader(D3D11ShaderSources.ExtractRGB, "CExtractRGB");
+            GetComputeShader(D3D11ShaderSources.GrayscaleToAlpha, "CGrayscaleToAlpha");
+            GetComputeShader(D3D11ShaderSources.SanitizeArtifacts, "CSanitizeArtifacts");
+            GetComputeShader(D3D11ShaderSources.CalculateBase, "CCalculateBase");
+            GetComputeShader(D3D11ShaderSources.CalculateMulti, "CCalculateMulti");
+            GetComputeShader(D3D11ShaderSources.CalculateEyeMulti, "CCalculateEyeMulti");
+            GetComputeShader(D3D11ShaderSources.TransplantData, "CTransplantData");
+            GetComputeShader(D3D11ShaderSources.SeperateByDifference, "CSeperateByDifference");
+        }
+
         /// <summary>Composites the top texture over the bottom texture into the output texture.</summary>
         public void DispatchLayerImages(VramTexture bottom, VramTexture top, VramTexture output, int srcWidth, int srcHeight) {
             ID3D11ComputeShader shader = GetComputeShader(D3D11ShaderSources.LayerImages, "CSLayerImages");
@@ -1277,6 +1303,18 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                 _layerCache = new VramTextureCache(_context);
                 return true;
             }
+        }
+
+        /// <summary>Initializes the device and compiles shaders on a background thread so the first compile does not pay for it.</summary>
+        public static void PreWarm() {
+            System.Threading.Tasks.Task.Run(() => {
+                try {
+                    if (!EnsureInitialized()) return;
+                    _context.WarmShaders();
+                } catch {
+                    // Lazy init still covers any pre-warm failure.
+                }
+            });
         }
 
         /// <summary>Composites top over bottom through D3D11, returning null when the backend is unavailable.</summary>
