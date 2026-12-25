@@ -59,5 +59,15 @@ namespace FFXIVLooseTextureCompiler.Export {
             // Return at least 1, but cap at processor count to avoid context switching overhead
             return Math.Clamp(safeThreads, 1, Environment.ProcessorCount);
         }
+
+        /// <summary>
+        /// Scales cache entry counts with available RAM so low-memory machines keep smaller caches.
+        /// </summary>
+        public static int GetAdaptiveCacheEntries(int defaultEntries) {
+            ulong availableBytes = GetAvailablePhysicalMemoryBytes();
+            if (availableBytes == 0) return defaultEntries;
+            double availableGb = availableBytes / (1024.0 * 1024.0 * 1024.0);
+            return Math.Clamp((int)Math.Floor(availableGb), 2, defaultEntries);
+        }
     }
 }

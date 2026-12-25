@@ -170,6 +170,26 @@ namespace FFXIVLooseTextureCompiler
         public static Bitmap AsymLalaToRelala(Bitmap inputImage) => PerformTransfer(inputImage, "asymlala_to_relala_transfer.tif");
         public static void ProcessBatches()
         {
+            // Warm the decode cache for every queued transfer input before the batches run.
+            foreach (var item in gen3ToBiboBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in biboToGen3Batch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in biboToTbseBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in tbseToBiboBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in sheetBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in gen2ToBiboBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in gen2ToGen3Batch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in otopopToVanillaLalaBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in vanillaLalaToOtopopBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in vanillaLalaToAsymLalaBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in asymLalaToVanillaLalaBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in asymLalaToOtopopBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in otopopToAsymLalaBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in relalaToAsymLalaBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in asymLalaToRelalaBatch) DecodePrefetcher.Enqueue(item.Item1);
+            foreach (var item in modularBatch) DecodePrefetcher.Enqueue(item.Input);
+            foreach (var item in gen3ToGen2Batch) DecodePrefetcher.Enqueue(item.Item2.Replace("gen2", "bibo"));
+            foreach (var item in biboToGen2Batch) DecodePrefetcher.Enqueue(item.Item1);
+
             foreach (var item in gen3ToBiboBatch) Gen3ToBibo(item.Item1, item.Item2);
             foreach (var item in biboToGen3Batch) BiboToGen3(item.Item1, item.Item2);
             // Cross-gender routes use the body transfer maps because there are no TBSE meshes to bake.
@@ -252,6 +272,18 @@ namespace FFXIVLooseTextureCompiler
                 return;
             }
             // GPU fast path: file → GPU → file, zero Bitmap overhead
+            if (D3D11Backend.Enabled)
+            {
+                try
+                {
+                    if (D3D11Backend.TransferFile(inputImage, outputImage, transferMapPath))
+                        return;
+                }
+                catch (Exception e)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[FastUVTransfer] D3D11 transfer failed, falling back: {e.Message}");
+                }
+            }
             if (UVTransferMap.UseGPUAcceleration)
             {
                 try
@@ -454,6 +486,17 @@ namespace FFXIVLooseTextureCompiler
                 return false;
             }
 
+            if (D3D11Backend.Enabled)
+            {
+                try
+                {
+                    if (D3D11Backend.TransferFile(inputPath, outputPath, mapPath)) return true;
+                }
+                catch (Exception e)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[FastUVTransfer] D3D11 map apply failed for {transferMapFilename}: {e.Message}");
+                }
+            }
             if (UVTransferMap.UseGPUAcceleration)
             {
                 try
@@ -724,6 +767,18 @@ namespace FFXIVLooseTextureCompiler
                 XNormal.BakeTransferMap(sourceMeshRelPath, targetMeshRelPath, transferMapPath);
             }
             // GPU fast path: file → GPU → file, zero Bitmap overhead
+            if (D3D11Backend.Enabled)
+            {
+                try
+                {
+                    if (D3D11Backend.TransferFile(inputImage, outputImage, transferMapPath))
+                        return;
+                }
+                catch (Exception e)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[FastUVTransfer] D3D11 transfer failed, falling back: {e.Message}");
+                }
+            }
             if (UVTransferMap.UseGPUAcceleration)
             {
                 try

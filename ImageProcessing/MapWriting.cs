@@ -5,6 +5,14 @@ using Bitmap = System.Drawing;
 namespace FFXIVLooseTextureCompiler.ImageProcessing {
     public class MapWriting {
         public static Bitmap.Bitmap CalculateBase(Bitmap.Bitmap file, Bitmap.Bitmap glow) {
+            if (D3D11Backend.Enabled) {
+                try {
+                    Bitmap.Bitmap d3d11 = D3D11Backend.CalculateBase(file, glow);
+                    if (d3d11 != null) return d3d11;
+                } catch (Exception ex) {
+                    System.Diagnostics.Debug.WriteLine($"[MapWriting.CalculateBase] D3D11 failed, falling back: {ex.Message}");
+                }
+            }
             // Try GPU-accelerated path first
             try {
                 return ComputeSharpMapWriting.CalculateBaseGpu(file, glow);
@@ -101,6 +109,14 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                 colour.B > minBrightness ? colour.B : 0);
         }
         public static Bitmap.Bitmap CalculateEyeMulti(Bitmap.Bitmap file, Bitmap.Bitmap glow) {
+            if (D3D11Backend.Enabled) {
+                try {
+                    Bitmap.Bitmap d3d11 = D3D11Backend.CalculateEyeMulti(file, glow);
+                    if (d3d11 != null) return d3d11;
+                } catch (Exception ex) {
+                    System.Diagnostics.Debug.WriteLine($"[MapWriting.CalculateEyeMulti] D3D11 failed, falling back: {ex.Message}");
+                }
+            }
             // Try GPU-accelerated path first
             try {
                 return ComputeSharpMapWriting.CalculateEyeMultiGpu(file, glow);
@@ -133,6 +149,14 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         }
 
         public static Bitmap.Bitmap CalculateMulti(Bitmap.Bitmap file, Bitmap.Bitmap glow) {
+            if (D3D11Backend.Enabled) {
+                try {
+                    Bitmap.Bitmap d3d11 = D3D11Backend.CalculateMulti(file, glow);
+                    if (d3d11 != null) return d3d11;
+                } catch (Exception ex) {
+                    System.Diagnostics.Debug.WriteLine($"[MapWriting.CalculateMulti] D3D11 failed, falling back: {ex.Message}");
+                }
+            }
             // Try GPU-accelerated path first
             try {
                 return ComputeSharpMapWriting.CalculateMultiGpu(file, glow);
@@ -197,6 +221,14 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         }
 
         public static Bitmap.Bitmap TransplantData(Bitmap.Bitmap file, Bitmap.Bitmap glow) {
+            if (D3D11Backend.Enabled) {
+                try {
+                    Bitmap.Bitmap d3d11 = D3D11Backend.TransplantData(file, glow);
+                    if (d3d11 != null) return d3d11;
+                } catch (Exception ex) {
+                    System.Diagnostics.Debug.WriteLine($"[MapWriting.TransplantData] D3D11 failed, falling back: {ex.Message}");
+                }
+            }
             // Try GPU-accelerated path first
             try {
                 return ComputeSharpMapWriting.TransplantDataGpu(file, glow);

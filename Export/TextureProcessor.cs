@@ -89,7 +89,7 @@ namespace FFXIVLooseTextureCompiler
 
         private void AddToBitmapCache(ConcurrentDictionary<string, Bitmap> cache, string key, Bitmap bitmap)
         {
-            if (cache.Count >= 15)
+            if (cache.Count >= MemoryHelper.GetAdaptiveCacheEntries(15))
             {
                 string firstKey = cache.Keys.First();
                 if (cache.TryRemove(firstKey, out Bitmap old) && old != null) old.Dispose();
@@ -153,22 +153,57 @@ namespace FFXIVLooseTextureCompiler
             }
             return hash;
         }
+        private static readonly ConcurrentDictionary<string, ulong> _hashCache = new ConcurrentDictionary<string, ulong>();
+
+        // Disk entries key off file identity, memory entries key off the path and invalidate on VFS writes.
+        private static string HashCacheKey(string path)
+        {
+            try
+            {
+                if (path.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase)) return path;
+                System.IO.FileInfo info = new System.IO.FileInfo(path);
+                if (!info.Exists) return null;
+                return path + "|" + info.LastWriteTimeUtc.Ticks + "|" + info.Length;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        public static void InvalidateHashCache(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            _hashCache.TryRemove(path, out _);
+            foreach (string key in _hashCache.Keys)
+            {
+                if (key.StartsWith(path + "|", StringComparison.OrdinalIgnoreCase)) _hashCache.TryRemove(key, out _);
+            }
+        }
+
         public ulong CreateHash(string path)
         {
             OnProgressReport?.Invoke(this, "Hashing " + Path.GetFileNameWithoutExtension(path));
-            string md5 = LtcUtility.GetMD5HashFromFile(path);
-            if (string.IsNullOrEmpty(md5)) {
+            string cacheKey = HashCacheKey(path);
+            if (cacheKey != null && _hashCache.TryGetValue(cacheKey, out ulong cachedHash))
+            {
                 OnProgressReport?.Invoke(this, "Hash Calculated");
-                return (ulong)path.GetHashCode();
+                return cachedHash;
             }
-            
-            if (md5.Length >= 16) {
-                if (ulong.TryParse(md5.Substring(0, 16), System.Globalization.NumberStyles.HexNumber, null, out ulong result)) {
-                    OnProgressReport?.Invoke(this, "Hash Calculated");
-                    return result;
-                }
-            }
+            ulong hash = ComputeHashValue(path);
+            if (cacheKey != null) _hashCache[cacheKey] = hash;
             OnProgressReport?.Invoke(this, "Hash Calculated");
+            return hash;
+        }
+
+        private static ulong ComputeHashValue(string path)
+        {
+            string md5 = LtcUtility.GetMD5HashFromFile(path);
+            if (string.IsNullOrEmpty(md5)) return (ulong)path.GetHashCode();
+
+            if (md5.Length >= 16) {
+                if (ulong.TryParse(md5.Substring(0, 16), System.Globalization.NumberStyles.HexNumber, null, out ulong result)) return result;
+            }
             return (ulong)md5.GetHashCode();
         }
         public void BatchTextureSet(TextureSet parent, TextureSet child)
@@ -330,6 +365,17 @@ namespace FFXIVLooseTextureCompiler
                 }
             }
         }
+        private static void EnqueueSetLayers(TextureSet set) {
+            FFXIVLooseTextureCompiler.ImageProcessing.DecodePrefetcher.Enqueue(set.Base);
+            foreach (string overlay in set.BaseOverlays) FFXIVLooseTextureCompiler.ImageProcessing.DecodePrefetcher.Enqueue(overlay);
+            FFXIVLooseTextureCompiler.ImageProcessing.DecodePrefetcher.Enqueue(set.Normal);
+            foreach (string overlay in set.NormalOverlays) FFXIVLooseTextureCompiler.ImageProcessing.DecodePrefetcher.Enqueue(overlay);
+            FFXIVLooseTextureCompiler.ImageProcessing.DecodePrefetcher.Enqueue(set.Mask);
+            foreach (string overlay in set.MaskOverlays) FFXIVLooseTextureCompiler.ImageProcessing.DecodePrefetcher.Enqueue(overlay);
+            FFXIVLooseTextureCompiler.ImageProcessing.DecodePrefetcher.Enqueue(set.Glow);
+            foreach (string overlay in set.GlowOverlays) FFXIVLooseTextureCompiler.ImageProcessing.DecodePrefetcher.Enqueue(overlay);
+        }
+
         public List<Group> Export(List<TextureSet> textureSetList, Dictionary<string, int> groupOptionTypes,
             string modPath, int generationType, bool generateNormals,
             bool generateMulti, bool useXNormal, string xNormalPathOverride = "")
@@ -376,6 +422,13 @@ namespace FFXIVLooseTextureCompiler
                 Dictionary<string, string> alreadyCalculatedMasks = new Dictionary<string, string>();
                 Dictionary<string, string> alreadyCalculatedGlows = new Dictionary<string, string>();
                 OnProgressReport?.Invoke(this, "Preparing Data");
+                // Warm the decode cache for every layer path while the set loop starts.
+                if (FFXIVLooseTextureCompiler.ImageProcessing.DecodeCache.Enabled) {
+                    foreach (TextureSet prefetchSet in textureSetList) {
+                        EnqueueSetLayers(prefetchSet);
+                        foreach (TextureSet childSet in prefetchSet.ChildSets) EnqueueSetLayers(childSet);
+                    }
+                }
                 foreach (TextureSet textureSet in textureSetList)
                 {
                     OnProgressReport?.Invoke(this, "Merging Layers " + textureSet.TextureSetName);
@@ -966,6 +1019,8 @@ namespace FFXIVLooseTextureCompiler
                 {
                     Thread.Sleep(10);
                 }
+                // Trim the memory filesystem once the export completes so RAM drops early.
+                TexIO.VirtualFileSystem.TrimAfterExport();
                 foreach (TextureSet textureSet in textureSetList)
                 {
                     textureSet.CleanTempFiles();

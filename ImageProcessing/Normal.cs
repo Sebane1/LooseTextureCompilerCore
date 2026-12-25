@@ -78,6 +78,14 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         //Optimized
 
         public static Bitmap Calculate(Bitmap file, Bitmap normalMask = null) {
+            if (D3D11Backend.Enabled) {
+                try {
+                    Bitmap d3d11 = D3D11Backend.CalculateNormal(file, normalMask);
+                    if (d3d11 != null) return d3d11;
+                } catch (Exception ex) {
+                    System.Diagnostics.Debug.WriteLine($"[Normal.Calculate] D3D11 path failed, falling back: {ex.Message}");
+                }
+            }
             // Try GPU-accelerated path first
             try {
                 return ComputeSharpNormal.CalculateGpu(file, normalMask);

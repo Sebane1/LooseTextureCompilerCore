@@ -51,6 +51,14 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         /// For best quality, use 16-bit TIFF transfer maps (.tif).
         /// </summary>
         public static Bitmap ApplyTransferMap(Bitmap sourceTexture, string transferMapPath, bool useBilinear = true) {
+            if (D3D11Backend.Enabled) {
+                try {
+                    Bitmap d3d11 = D3D11Backend.ApplyTransferMap(sourceTexture, transferMapPath, useBilinear);
+                    if (d3d11 != null) return d3d11;
+                } catch (Exception ex) {
+                    System.Diagnostics.Debug.WriteLine($"[UVTransferMap.ApplyTransferMap] D3D11 failed, falling back: {ex.Message}");
+                }
+            }
             if (UseGPUAcceleration) {
                 try {
                     Bitmap finalFast = ComputeSharpUVTransfer.ApplyTransferMapFast(sourceTexture, transferMapPath, useBilinear);
@@ -86,7 +94,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                         for (int x = 0; x < accessor.Width; x++) {
                             Rgba64 pixel = rowSpan[x];
                             int idx = rowOffset + x;
-                            bool valid = pixel.A >= 65535;
+                            // GPU shaders treat W >= 0.999 as valid so the CPU matches at A >= 65470.
+                            bool valid = pixel.A >= 65470;
                             mapValid[idx] = valid;
 
                             if (valid) {
@@ -115,6 +124,9 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
 
             Bitmap rgbResult = ApplyTransferMapInternal(rgbSource, mapX, mapY, mapValid, destWidth, destHeight, useBilinear);
             Bitmap alphaResult = ApplyTransferMapInternal(alphaSource, mapX, mapY, mapValid, destWidth, destHeight, useBilinear);
+
+            // Carve seams before dilation so the CPU matches the GPU heal step.
+            HealSeams(rgbResult, alphaResult, mapX, mapY, mapValid, destWidth, destHeight, rgbSource.Width, rgbSource.Height);
 
             DilateEdges(rgbResult, EdgePadding);
             DilateEdges(alphaResult, EdgePadding);
@@ -380,6 +392,70 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             }
 
             lockBmp.UnlockBits();
+        }
+
+        /// <summary>
+        /// Carves seam pixels out of the warped results so dilation can heal them, mirroring HealUvSeamsShader.
+        /// </summary>
+        private static void HealSeams(Bitmap rgbResult, Bitmap alphaResult, float[] mapX, float[] mapY, bool[] mapValid, int destWidth, int destHeight, int sourceWidth, int sourceHeight) {
+            LockBitmap rgbLock = new LockBitmap(rgbResult);
+            LockBitmap alphaLock = new LockBitmap(alphaResult);
+            rgbLock.LockBits();
+            alphaLock.LockBits();
+            byte[] rgbPixels = rgbLock.Pixels;
+            byte[] alphaPixels = alphaLock.Pixels;
+
+            System.Threading.Tasks.Parallel.For(0, destHeight, y => {
+                for (int x = 0; x < destWidth; x++) {
+                    int idx = y * destWidth + x;
+                    if (!mapValid[idx]) continue;
+
+                    float srcX = mapX[idx] * sourceWidth;
+                    float srcY = mapY[idx] * sourceHeight;
+                    bool isSeam = false;
+
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            if (dx == 0 && dy == 0) continue;
+                            int nx = x + dx;
+                            int ny = y + dy;
+                            if (nx >= 0 && nx < destWidth && ny >= 0 && ny < destHeight) {
+                                int nIdx = ny * destWidth + nx;
+                                if (!mapValid[nIdx]) {
+                                    isSeam = true;
+                                    break;
+                                }
+                                float nSrcX = mapX[nIdx] * sourceWidth;
+                                float nSrcY = mapY[nIdx] * sourceHeight;
+                                float distSq = (srcX - nSrcX) * (srcX - nSrcX) + (srcY - nSrcY) * (srcY - nSrcY);
+                                if (distSq > 16.0f) {
+                                    isSeam = true;
+                                    break;
+                                }
+                            } else {
+                                isSeam = true;
+                                break;
+                            }
+                        }
+                        if (isSeam) break;
+                    }
+
+                    if (isSeam) {
+                        int pxIdx = idx * 4;
+                        rgbPixels[pxIdx] = 0;
+                        rgbPixels[pxIdx + 1] = 0;
+                        rgbPixels[pxIdx + 2] = 0;
+                        rgbPixels[pxIdx + 3] = 0;
+                        alphaPixels[pxIdx] = 0;
+                        alphaPixels[pxIdx + 1] = 0;
+                        alphaPixels[pxIdx + 2] = 0;
+                        alphaPixels[pxIdx + 3] = 0;
+                    }
+                }
+            });
+
+            rgbLock.UnlockBits();
+            alphaLock.UnlockBits();
         }
     }
 }

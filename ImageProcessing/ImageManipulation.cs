@@ -178,6 +178,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             }
         }
         public static Bitmap BoostAboveThreshold(Bitmap file, int threshhold) {
+            Bitmap d3d11 = TryD3D11(() => D3D11Backend.BoostAboveThreshold(file, threshhold));
+            if (d3d11 != null) return d3d11;
             try {
                 return ComputeSharpImageManipulation.BoostAboveThresholdGpu(file, threshhold);
             } catch (Exception ex) {
@@ -220,6 +222,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         }
 
         public static Bitmap SanitizeArtifacts(Bitmap file) {
+            Bitmap d3d11 = TryD3D11(() => D3D11Backend.SanitizeArtifacts(file));
+            if (d3d11 != null) return d3d11;
             try {
                 return ComputeSharpImageManipulation.SanitizeArtifactsGpu(file);
             } catch (Exception ex) {
@@ -251,6 +255,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         }
 
         public static Bitmap InvertImage(Bitmap file) {
+            Bitmap d3d11 = TryD3D11(() => D3D11Backend.InvertImage(file));
+            if (d3d11 != null) return d3d11;
             try {
                 return ComputeSharpImageManipulation.InvertImageGpu(file);
             } catch (Exception ex) {
@@ -318,6 +324,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         }
         public static Bitmap ExtractRGB(Bitmap file, bool isNormal = false) {
             if (!isNormal) {
+                Bitmap d3d11 = TryD3D11(() => D3D11Backend.ExtractRGB(file));
+                if (d3d11 != null) return d3d11;
                 try {
                     return ComputeSharpImageManipulation.ExtractRGBGpu(file);
                 } catch (Exception ex) {
@@ -346,6 +354,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             return image;
         }
         public static Bitmap ExtractRed(Bitmap file) {
+            Bitmap d3d11 = TryD3D11(() => D3D11Backend.ExtractRed(file));
+            if (d3d11 != null) return d3d11;
             try {
                 return ComputeSharpImageManipulation.ExtractRedGpu(file);
             } catch (Exception ex) {
@@ -368,6 +378,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             return image;
         }
         public static Bitmap ExtractGreen(Bitmap file) {
+            Bitmap d3d11 = TryD3D11(() => D3D11Backend.ExtractGreen(file));
+            if (d3d11 != null) return d3d11;
             try {
                 return ComputeSharpImageManipulation.ExtractGreenGpu(file);
             } catch (Exception ex) {
@@ -445,6 +457,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         }
 
         public static Bitmap ExtractBlue(Bitmap file) {
+            Bitmap d3d11 = TryD3D11(() => D3D11Backend.ExtractBlue(file));
+            if (d3d11 != null) return d3d11;
             try {
                 return ComputeSharpImageManipulation.ExtractBlueGpu(file);
             } catch (Exception ex) {
@@ -591,6 +605,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         }
 
         public static Bitmap ExtractAlpha(Bitmap file) {
+            Bitmap d3d11 = TryD3D11(() => D3D11Backend.ExtractAlpha(file));
+            if (d3d11 != null) return d3d11;
             try {
                 return ComputeSharpImageManipulation.ExtractAlphaGpu(file);
             } catch (Exception ex) {
@@ -733,6 +749,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         }
 
         public static Bitmap GrayscaleToAlpha(Bitmap file) {
+            Bitmap d3d11 = TryD3D11(() => D3D11Backend.GrayscaleToAlpha(file));
+            if (d3d11 != null) return d3d11;
             try {
                 return ComputeSharpImageManipulation.GrayscaleToAlphaGpu(file);
             } catch (Exception ex) {
@@ -861,6 +879,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             clothingMultiConversion.Save(ImageManipulation.ReplaceExtension(ImageManipulation.AddSuffix(filename, "_mask"), ".png"), ImageFormat.Png);
         }
         public static Bitmap MergeAlphaToRGB(Bitmap alpha, Bitmap rgb) {
+            Bitmap d3d11 = TryD3D11(() => D3D11Backend.MergeAlphaToRGB(alpha, rgb));
+            if (d3d11 != null) return d3d11;
             try {
                 return ComputeSharpImageManipulation.MergeAlphaToRGBGpu(alpha, rgb);
             } catch (Exception ex) {
@@ -988,6 +1008,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             return new Bitmap(tattoo.Width, tattoo.Height);
         }
         public static Bitmap SeperateByDifference(Bitmap tattoo, Bitmap underlay) {
+            Bitmap d3d11 = TryD3D11(() => D3D11Backend.SeperateByDifference(tattoo, underlay));
+            if (d3d11 != null) return d3d11;
             try {
                 return ComputeSharpUnderlay.SeperateByDifferenceGpu(tattoo, underlay);
             } catch (Exception ex) {
@@ -1087,16 +1109,48 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             return image;
         }
 
-        public static Bitmap LayerImages(Bitmap bottomLayer, Bitmap topLayer, string alphaOverride = "", bool invertAlpha = false, bool dontInvertAlphaOverride = false) {
-            Bitmap image;
+        private static Bitmap TryD3D11LayerImages(Bitmap bottom, Bitmap top) {
+            if (!D3D11Backend.Enabled) return null;
             try {
-                image = ComputeSharpLayering.LayerImagesGpu(bottomLayer, topLayer);
+                return D3D11Backend.LayerImages(bottom, top);
             } catch (Exception ex) {
-                System.Diagnostics.Debug.WriteLine($"[ImageManipulation.LayerImages] GPU failed, falling back to CPU: {ex.Message}");
-                using (Bitmap rgb = ImageManipulation.ExtractRGB(bottomLayer)) {
-                    using (Bitmap step1 = ImageManipulation.DrawImage(rgb, bottomLayer, 0, 0, bottomLayer.Width, bottomLayer.Height)) {
-                        float widthRatio = (float)topLayer.Width / (float)topLayer.Height;
-                        image = ImageManipulation.DrawImage(step1, topLayer, 0, 0, (int)(bottomLayer.Height * widthRatio), bottomLayer.Height);
+                System.Diagnostics.Debug.WriteLine($"[ImageManipulation.LayerImages] D3D11 path failed, falling back: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static Bitmap TryD3D11MergeMultiple(List<string> paths, int width, int height, List<System.Numerics.Vector4> tints, List<int> blendModes) {
+            if (!D3D11Backend.Enabled) return null;
+            try {
+                return D3D11Backend.MergeMultipleImages(paths, width, height, tints, blendModes);
+            } catch (Exception ex) {
+                System.Diagnostics.Debug.WriteLine($"[ImageManipulation.MergeImageLayers] D3D11 merge failed, falling back: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static Bitmap TryD3D11(Func<Bitmap> op) {
+            if (!D3D11Backend.Enabled) return null;
+            try {
+                return op();
+            } catch (Exception ex) {
+                System.Diagnostics.Debug.WriteLine($"[ImageManipulation] D3D11 op failed, falling back: {ex.Message}");
+                return null;
+            }
+        }
+
+        public static Bitmap LayerImages(Bitmap bottomLayer, Bitmap topLayer, string alphaOverride = "", bool invertAlpha = false, bool dontInvertAlphaOverride = false) {
+            Bitmap image = TryD3D11LayerImages(bottomLayer, topLayer);
+            if (image == null) {
+                try {
+                    image = ComputeSharpLayering.LayerImagesGpu(bottomLayer, topLayer);
+                } catch (Exception ex) {
+                    System.Diagnostics.Debug.WriteLine($"[ImageManipulation.LayerImages] GPU failed, falling back to CPU: {ex.Message}");
+                    using (Bitmap rgb = ImageManipulation.ExtractRGB(bottomLayer)) {
+                        using (Bitmap step1 = ImageManipulation.DrawImage(rgb, bottomLayer, 0, 0, bottomLayer.Width, bottomLayer.Height)) {
+                            float widthRatio = (float)topLayer.Width / (float)topLayer.Height;
+                            image = ImageManipulation.DrawImage(step1, topLayer, 0, 0, (int)(bottomLayer.Height * widthRatio), bottomLayer.Height);
+                        }
                     }
                 }
             }
@@ -1596,7 +1650,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                     System.Diagnostics.Stopwatch totalTimer = System.Diagnostics.Stopwatch.StartNew();
 
                     System.Diagnostics.Stopwatch gpuTimer = System.Diagnostics.Stopwatch.StartNew();
-                    Bitmap outputBitmap = ComputeSharpLayering.MergeMultipleImagesGpuFromPaths(validPaths, maxX, maxY, tints, false, blendModes);
+                    Bitmap outputBitmap = TryD3D11MergeMultiple(validPaths, maxX, maxY, tints, blendModes)
+                        ?? ComputeSharpLayering.MergeMultipleImagesGpuFromPaths(validPaths, maxX, maxY, tints, false, blendModes);
                     gpuTimer.Stop();
                     bench.AppendLine($"GPU Load+Merge (unified): {gpuTimer.ElapsedMilliseconds}ms");
                     

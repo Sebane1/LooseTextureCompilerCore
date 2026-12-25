@@ -44,7 +44,15 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing
                 return MinimumMaxBytes;
 
             long halfAvailable = (long)Math.Min(availableBytes / 2, long.MaxValue);
-            return Math.Clamp(halfAvailable, MinimumMaxBytes, AbsoluteMaxBytes);
+            return Math.Clamp(halfAvailable, ComputeMinimumMaxBytes(), AbsoluteMaxBytes);
+        }
+
+        // The floor shrinks on small-RAM machines so the VFS never claims more than a quarter of memory.
+        private static long ComputeMinimumMaxBytes()
+        {
+            ulong availableBytes = MemoryHelper.GetAvailablePhysicalMemoryBytes();
+            long quarterAvailable = (long)(availableBytes / 4);
+            return Math.Clamp(quarterAvailable, 512L * 1024 * 1024, MinimumMaxBytes);
         }
 
         public bool TryGetValue(string key, out TexIO.MemoryFile value)
@@ -84,6 +92,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing
             _lastAccessUtcTicks[key] = DateTime.UtcNow.Ticks;
             Interlocked.Add(ref _totalBytes, EstimateBytes(value));
             ComputeSharpLayering.InvalidateCache(key);
+            FFXIVLooseTextureCompiler.TextureProcessor.InvalidateHashCache(key);
             TrimToMaxBytes();
         }
 
@@ -124,6 +133,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing
                         Interlocked.Add(ref _totalBytes, -EstimateBytes(removedFile));
                         _lastAccessUtcTicks.TryRemove(key, out _);
                         ComputeSharpLayering.InvalidateCache(key);
+                        FFXIVLooseTextureCompiler.TextureProcessor.InvalidateHashCache(key);
                         removed++;
                     }
                 }

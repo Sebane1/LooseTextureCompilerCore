@@ -854,9 +854,15 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         private static System.Collections.Concurrent.ConcurrentDictionary<string, System.IO.FileSystemWatcher> _watchers = new();
         private static System.Collections.Concurrent.ConcurrentDictionary<string, byte> _invalidatedPaths = new();
         private static System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _lastAccess = new();
-        private const int MAX_CACHE_SIZE = 15;
+        // Cache depth scales with available RAM so low-memory machines keep smaller caches.
+        private static int MAX_CACHE_SIZE => FFXIVLooseTextureCompiler.Export.MemoryHelper.GetAdaptiveCacheEntries(15);
 
         private static readonly object _gpuLock = new object();
+
+        /// <summary>True when the RAM pixel cache already holds this path uninvalidated.</summary>
+        public static bool HasCpuPixels(string path) {
+            return _cpuPixelCache.ContainsKey(path) && !_invalidatedPaths.ContainsKey(path);
+        }
 
         public static void AuditVram() {
             if (_vramCache.Count > MAX_CACHE_SIZE) {
@@ -1032,61 +1038,10 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             if (!TexIO.Exists(path))
                 return result;
 
-            // Cache miss — decode pixels on CPU
-            // .tex/.dds: load raw RGBA bytes directly from OtterTex, bypassing GDI Bitmap
-            // entirely to avoid premultiplied alpha corruption on low-alpha textures (e.g. face normals).
-            if (path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)) {
-                while (TexIO.IsFileLocked(path)) { System.Threading.Thread.Sleep(100); }
-                var kv = TexIO.TexToBytes(path);
-                result.Pixels = kv.Value;
-                result.Width = kv.Key.Width;
-                result.Height = kv.Key.Height;
-                // Swizzle RGBA → BGRA (pipeline uses Bgra32 throughout)
-                for (int i = 0; i < result.Pixels.Length; i += 4) {
-                    byte tmp = result.Pixels[i];
-                    result.Pixels[i] = result.Pixels[i + 2];
-                    result.Pixels[i + 2] = tmp;
-                }
-            } else if (path.EndsWith(".dds", StringComparison.OrdinalIgnoreCase)) {
-                while (TexIO.IsFileLocked(path)) { System.Threading.Thread.Sleep(100); }
-                var kv = TexIO.DDSToBytes(path);
-                result.Pixels = kv.Value;
-                result.Width = kv.Key.Width;
-                result.Height = kv.Key.Height;
-                // Swizzle RGBA → BGRA
-                for (int i = 0; i < result.Pixels.Length; i += 4) {
-                    byte tmp = result.Pixels[i];
-                    result.Pixels[i] = result.Pixels[i + 2];
-                    result.Pixels[i + 2] = tmp;
-                }
-            } else if (path.EndsWith(".ltct", StringComparison.OrdinalIgnoreCase) ||
-                       path.EndsWith(".raw", StringComparison.OrdinalIgnoreCase)) {
-                // .ltct/.raw: keep GDI path (these don't carry face-normal-style alpha data)
-                using (var bitmap = TexIO.ResolveBitmap(path)) {
-                    Bitmap safe = bitmap.PixelFormat == PixelFormat.Format32bppArgb ? bitmap : bitmap.Clone(new Rectangle(0, 0, bitmap.Width, bitmap.Height), PixelFormat.Format32bppArgb);
-                    var bmpData = safe.LockBits(new Rectangle(0, 0, safe.Width, safe.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
-                    result.Pixels = new byte[safe.Width * safe.Height * 4];
-                    Marshal.Copy(bmpData.Scan0, result.Pixels, 0, result.Pixels.Length);
-                    safe.UnlockBits(bmpData);
-                    if (safe != bitmap) safe.Dispose();
-                    result.Width = safe.Width;
-                    result.Height = safe.Height;
-                }
-            } else {
-                while (TexIO.IsFileLocked(path)) { System.Threading.Thread.Sleep(100); }
-                using (var ms = new System.IO.MemoryStream()) {
-                    using (var fs = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)) {
-                        fs.CopyTo(ms);
-                    }
-                    ms.Position = 0;
-                    using (var image = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Bgra32>(ms)) {
-                        result.Pixels = new byte[image.Width * image.Height * 4];
-                        image.CopyPixelDataTo(result.Pixels);
-                        result.Width = image.Width;
-                        result.Height = image.Height;
-                    }
-                }
-            }
+            var (decodedWidth, decodedHeight, decodedPixels) = DecodeCache.GetOrDecode(path, () => DecodeFileBytes(path));
+            result.Pixels = decodedPixels;
+            result.Width = decodedWidth;
+            result.Height = decodedHeight;
 
             // Store in CPU pixel cache for fast buffer packing on future calls
             if (result.Pixels != null && FFXIVLooseTextureCompiler.PathOrganization.UniversalTextureSetCreator.UseMemoryCache) {
@@ -1096,6 +1051,68 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             }
 
             return result;
+        }
+
+        // Cache miss — decode pixels on CPU
+        // .tex/.dds: load raw RGBA bytes directly from OtterTex, bypassing GDI Bitmap
+        // entirely to avoid premultiplied alpha corruption on low-alpha textures (e.g. face normals).
+        internal static (int Width, int Height, byte[] Pixels) DecodeFileBytes(string path) {
+            int width;
+            int height;
+            byte[] pixels;
+            if (path.EndsWith(".tex", StringComparison.OrdinalIgnoreCase)) {
+                while (TexIO.IsFileLocked(path)) { System.Threading.Thread.Sleep(100); }
+                var kv = TexIO.TexToBytes(path);
+                pixels = kv.Value;
+                width = kv.Key.Width;
+                height = kv.Key.Height;
+                // Swizzle RGBA → BGRA (pipeline uses Bgra32 throughout)
+                for (int i = 0; i < pixels.Length; i += 4) {
+                    byte tmp = pixels[i];
+                    pixels[i] = pixels[i + 2];
+                    pixels[i + 2] = tmp;
+                }
+            } else if (path.EndsWith(".dds", StringComparison.OrdinalIgnoreCase)) {
+                while (TexIO.IsFileLocked(path)) { System.Threading.Thread.Sleep(100); }
+                var kv = TexIO.DDSToBytes(path);
+                pixels = kv.Value;
+                width = kv.Key.Width;
+                height = kv.Key.Height;
+                // Swizzle RGBA → BGRA
+                for (int i = 0; i < pixels.Length; i += 4) {
+                    byte tmp = pixels[i];
+                    pixels[i] = pixels[i + 2];
+                    pixels[i + 2] = tmp;
+                }
+            } else if (path.EndsWith(".ltct", StringComparison.OrdinalIgnoreCase) ||
+                       path.EndsWith(".raw", StringComparison.OrdinalIgnoreCase)) {
+                // .ltct/.raw: keep GDI path (these don't carry face-normal-style alpha data)
+                using (var bitmap = TexIO.ResolveBitmap(path)) {
+                    Bitmap safe = bitmap.PixelFormat == PixelFormat.Format32bppArgb ? bitmap : bitmap.Clone(new Rectangle(0, 0, bitmap.Width, bitmap.Height), PixelFormat.Format32bppArgb);
+                    var bmpData = safe.LockBits(new Rectangle(0, 0, safe.Width, safe.Height), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                    pixels = new byte[safe.Width * safe.Height * 4];
+                    Marshal.Copy(bmpData.Scan0, pixels, 0, pixels.Length);
+                    safe.UnlockBits(bmpData);
+                    if (safe != bitmap) safe.Dispose();
+                    width = safe.Width;
+                    height = safe.Height;
+                }
+            } else {
+                while (TexIO.IsFileLocked(path)) { System.Threading.Thread.Sleep(100); }
+                using (var ms = new System.IO.MemoryStream()) {
+                    using (var fs = new System.IO.FileStream(path, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read)) {
+                        fs.CopyTo(ms);
+                    }
+                    ms.Position = 0;
+                    using (var image = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Bgra32>(ms)) {
+                        pixels = new byte[image.Width * image.Height * 4];
+                        image.CopyPixelDataTo(pixels);
+                        width = image.Width;
+                        height = image.Height;
+                    }
+                }
+            }
+            return (width, height, pixels);
         }
 
         // Phase 2: GPU upload (must be called sequentially on a single thread)
