@@ -172,7 +172,7 @@ namespace FFXIVLooseTextureCompiler
         {
             foreach (var item in gen3ToBiboBatch) Gen3ToBibo(item.Item1, item.Item2);
             foreach (var item in biboToGen3Batch) BiboToGen3(item.Item1, item.Item2);
-            // Cross-sex routes use the body transfer maps because there are no TBSE meshes to bake.
+            // Cross-gender routes use the body transfer maps because there are no TBSE meshes to bake.
             foreach (var item in biboToTbseBatch) ConvertSheet(item.Item1, item.Item2, "bibo", "tbse");
             foreach (var item in tbseToBiboBatch) ConvertSheet(item.Item1, item.Item2, "tbse", "bibo");
             foreach (var item in sheetBatch) ConvertSheet(item.Item1, item.Item2, item.Item3, item.Item4);
@@ -349,10 +349,10 @@ namespace FFXIVLooseTextureCompiler
 
         public static List<Tuple<string, string>> tbseToBiboBatch = new List<Tuple<string, string>>();
 
-        public static bool EnableCrossSexConversion { get; set; } = true;
+        public static bool EnableCrossGenderConversion { get; set; } = true;
 
         /// <summary>Whether exactly one side of the pair is a men's layout (tbse or vanillamale).</summary>
-        public static bool IsCrossSexPair(string fromSpace, string toSpace)
+        public static bool IsCrossGenderPair(string fromSpace, string toSpace)
         {
             static bool IsMens(string s) =>
                 string.Equals(s, "tbse", StringComparison.OrdinalIgnoreCase)
@@ -536,7 +536,7 @@ namespace FFXIVLooseTextureCompiler
             string to = DoubledSpaceOf(toSpace);
             if (from == null || to == null) return false;
 
-            if (!EnableCrossSexConversion && IsCrossSexPair(fromSpace, toSpace)) return false;
+            if (!EnableCrossGenderConversion && IsCrossGenderPair(fromSpace, toSpace)) return false;
 
             List<string> hops = MapHops(from, to);
             if (hops == null) return false;

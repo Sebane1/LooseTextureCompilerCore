@@ -9,7 +9,7 @@ using System.Threading.Tasks;
 namespace LooseTextureCompilerCore
 {
     /// <summary>
-    /// Downloads the bibo/TBSE cross-sex transfer maps published by Solona for Proteus,
+    /// Downloads the bibo/TBSE cross-gender transfer maps published by Solona for Proteus,
     /// pinned by size and SHA-256.
     /// </summary>
     public static class TbseTransferMaps

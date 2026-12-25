@@ -149,7 +149,7 @@ public sealed class PainterUvBridge : IDisposable
             // Incomplete route, fall through to the no-map bookkeeping below.
         }
 
-        // Record where a map was looked for and ask for the pinned pair on cross-sex bridges.
+        // Record where a map was looked for and ask for the pinned pair on cross-gender bridges.
         string filename = $"{canvasType}_to_{previewType}_transfer.tif";
         foreach (string baseDir in GlobalPathStorage.GetResourceBaseCandidates(modDirectoryHint))
         {
@@ -159,7 +159,7 @@ public sealed class PainterUvBridge : IDisposable
 
         if (route == null
             && IsHumanBodyLayout(canvasType) && IsHumanBodyLayout(previewType)
-            && FastUVTransfer.IsCrossSexPair(canvasType, previewType))
+            && FastUVTransfer.IsCrossGenderPair(canvasType, previewType))
         {
             TbseTransferMaps.RaiseMapsMissing(filename);
         }

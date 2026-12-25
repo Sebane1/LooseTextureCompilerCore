@@ -1485,7 +1485,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                                     case "asymlalatovanillalala": FastUVTransfer.AsymLalaToVanillaLala(image, cachedPath); break;
                                     case "asymlalatootopop": FastUVTransfer.AsymLalaToOtopop(image, cachedPath); break;
                                     case "otopoptoasymlala": FastUVTransfer.OtopopToAsymLala(image, cachedPath); break;
-                                    // Cross-sex routes convert through the bibo/TBSE maps, leaving the layer unconverted while a map is missing.
+                                    // Cross-gender routes convert through the bibo/TBSE maps, leaving the layer unconverted while a map is missing.
                                     case "bibototbse":
                                     case "gen3totbse":
                                     case "gen2totbse":
