@@ -1449,6 +1449,56 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             return ComputeSharpLayering.MergeMultipleImagesGpu(validImages.ToArray(), maxX, maxY);
         }
 
+        /// <summary>Resolves a layer's art into the target UV space, reusing the conversion cache and converting on first use.</summary>
+        internal static string ResolveLayerPathForTargetUV(string image, string sourceUV, string targetUV) {
+            if (string.IsNullOrEmpty(image)) return image;
+            if (string.IsNullOrEmpty(sourceUV) || string.IsNullOrEmpty(targetUV) || sourceUV.ToLower() == targetUV.ToLower()) return image;
+
+            string fileHash = LooseTextureCompilerCore.LtcUtility.GetMD5HashFromFile(image);
+
+            string ext = FFXIVLooseTextureCompiler.ImageProcessing.UVTransferMap.UseGPUAcceleration ? ".raw" : ".png";
+            string prefix = (FFXIVLooseTextureCompiler.ImageProcessing.UVTransferMap.UseGPUAcceleration && FFXIVLooseTextureCompiler.PathOrganization.UniversalTextureSetCreator.UseMemoryCache) ? "memory:\\" : "";
+
+            string baseDir = image.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase) ? "" : (Path.GetDirectoryName(image) ?? "");
+            string cachedPath = prefix + Path.Combine(baseDir, fileHash + $"_from_{sourceUV.ToLower()}_to_{targetUV.ToLower()}" + ext);
+
+            if (!FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(cachedPath) && !TexIO.VirtualFileSystem.ContainsKey(cachedPath)) {
+                string conversionKey = sourceUV.ToLower() + "to" + targetUV.ToLower();
+                try {
+                    switch (conversionKey) {
+                        case "bibotogen2": FastUVTransfer.BiboToGen2(image, cachedPath); break;
+                        case "bibotogen3": FastUVTransfer.BiboToGen3(image, cachedPath); break;
+                        case "gen3togen2": FastUVTransfer.Gen3ToGen2(image, cachedPath); break;
+                        case "gen3tobibo": FastUVTransfer.Gen3ToBibo(image, cachedPath); break;
+                        case "gen2tobibo": FastUVTransfer.Gen2ToBibo(image, cachedPath); break;
+                        case "gen2togen3": FastUVTransfer.Gen2ToGen3(image, cachedPath); break;
+                        case "otopoptovanillalala": FastUVTransfer.OtopopToVanillaLala(image, cachedPath); break;
+                        case "vanillalalatootopop": FastUVTransfer.VanillaLalaToOtopop(image, cachedPath); break;
+                        case "vanillalalatoasymlala": FastUVTransfer.VanillaLalaToAsymLala(image, cachedPath); break;
+                        case "asymlalatovanillalala": FastUVTransfer.AsymLalaToVanillaLala(image, cachedPath); break;
+                        case "asymlalatootopop": FastUVTransfer.AsymLalaToOtopop(image, cachedPath); break;
+                        case "otopoptoasymlala": FastUVTransfer.OtopopToAsymLala(image, cachedPath); break;
+                        // Cross-gender routes convert through the bibo/TBSE maps, leaving the layer unconverted while a map is missing.
+                        case "bibototbse":
+                        case "gen3totbse":
+                        case "gen2totbse":
+                        case "tcbetobibo":
+                        case "tcbetogen3":
+                        case "tcbetogen2":
+                        case "tcbetovanillamale":
+                        case "bibotovanillamale":
+                        case "gen3tovanillamale":
+                        case "gen2tovanillamale":
+                            FastUVTransfer.ConvertSheet(image, cachedPath, sourceUV, targetUV); break;
+                    }
+                } catch { }
+            }
+            if (FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(cachedPath) || TexIO.VirtualFileSystem.ContainsKey(cachedPath)) {
+                return cachedPath;
+            }
+            return image;
+        }
+
         public static string MergeImageLayers(List<string> images, List<string> uvs, string targetUV, string ouputPath, float scale = 1.0f, System.Collections.Generic.List<System.Numerics.Vector4> tints = null, System.Collections.Generic.List<int> blendModes = null) {
             int maxX = 0;
             int maxY = 0;
@@ -1458,52 +1508,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             for (int i = 0; i < images.Count; i++) {
                 var image = images[i];
                 if (!string.IsNullOrEmpty(image) && (FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(image) || image.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase))) {
-                    string pathToLoad = image;
-
-                    if (uvs != null && i < uvs.Count && !string.IsNullOrEmpty(uvs[i]) && !string.IsNullOrEmpty(targetUV) && uvs[i].ToLower() != targetUV.ToLower()) {
-                        string fileHash = LooseTextureCompilerCore.LtcUtility.GetMD5HashFromFile(image);
-                        
-                        string ext = FFXIVLooseTextureCompiler.ImageProcessing.UVTransferMap.UseGPUAcceleration ? ".raw" : ".png";
-                        string prefix = (FFXIVLooseTextureCompiler.ImageProcessing.UVTransferMap.UseGPUAcceleration && FFXIVLooseTextureCompiler.PathOrganization.UniversalTextureSetCreator.UseMemoryCache) ? "memory:\\" : "";
-
-                        string baseDir = image.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase) ? "" : (Path.GetDirectoryName(image) ?? "");
-                        string cachedPath = prefix + Path.Combine(baseDir, fileHash + $"_from_{uvs[i].ToLower()}_to_{targetUV.ToLower()}" + ext);
-
-                        if (!FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(cachedPath) && !TexIO.VirtualFileSystem.ContainsKey(cachedPath)) {
-                            string conversionKey = uvs[i].ToLower() + "to" + targetUV.ToLower();
-                            try {
-                                switch (conversionKey) {
-                                    case "bibotogen2": FastUVTransfer.BiboToGen2(image, cachedPath); break;
-                                    case "bibotogen3": FastUVTransfer.BiboToGen3(image, cachedPath); break;
-                                    case "gen3togen2": FastUVTransfer.Gen3ToGen2(image, cachedPath); break;
-                                    case "gen3tobibo": FastUVTransfer.Gen3ToBibo(image, cachedPath); break;
-                                    case "gen2tobibo": FastUVTransfer.Gen2ToBibo(image, cachedPath); break;
-                                    case "gen2togen3": FastUVTransfer.Gen2ToGen3(image, cachedPath); break;
-                                    case "otopoptovanillalala": FastUVTransfer.OtopopToVanillaLala(image, cachedPath); break;
-                                    case "vanillalalatootopop": FastUVTransfer.VanillaLalaToOtopop(image, cachedPath); break;
-                                    case "vanillalalatoasymlala": FastUVTransfer.VanillaLalaToAsymLala(image, cachedPath); break;
-                                    case "asymlalatovanillalala": FastUVTransfer.AsymLalaToVanillaLala(image, cachedPath); break;
-                                    case "asymlalatootopop": FastUVTransfer.AsymLalaToOtopop(image, cachedPath); break;
-                                    case "otopoptoasymlala": FastUVTransfer.OtopopToAsymLala(image, cachedPath); break;
-                                    // Cross-gender routes convert through the bibo/TBSE maps, leaving the layer unconverted while a map is missing.
-                                    case "bibototbse":
-                                    case "gen3totbse":
-                                    case "gen2totbse":
-                                    case "tcbetobibo":
-                                    case "tcbetogen3":
-                                    case "tcbetogen2":
-                                    case "tcbetovanillamale":
-                                    case "bibotovanillamale":
-                                    case "gen3tovanillamale":
-                                    case "gen2tovanillamale":
-                                        FastUVTransfer.ConvertSheet(image, cachedPath, uvs[i], targetUV); break;
-                                }
-                            } catch { }
-                        }
-                        if (FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(cachedPath) || TexIO.VirtualFileSystem.ContainsKey(cachedPath)) {
-                            pathToLoad = cachedPath;
-                        }
-                    }
+                    string pathToLoad = ResolveLayerPathForTargetUV(image, (uvs != null && i < uvs.Count) ? uvs[i] : null, targetUV);
 
                     validPaths.Add(pathToLoad);
                     if (tints != null && i < tints.Count) {

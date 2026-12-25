@@ -14,8 +14,10 @@ namespace FFXIVLooseTextureCompiler.PathOrganization {
         private List<string> _baseOverlayUVs = new List<string>();
         private List<System.Numerics.Vector4> _baseOverlayTints = new List<System.Numerics.Vector4>();
         private List<int> _baseOverlayBlendModes = new List<int>();
+        private List<float> _baseOverlaySkinToneMasks = new List<float>();
         private int _baseBlendMode = 0;
         private System.Numerics.Vector4 _baseTint = System.Numerics.Vector4.One;
+        private float _baseSkinToneMask = 1f;
         private string _normal = "";
         private string _normalUV = "";
         private List<string> _normalOverlays = new List<string>();
@@ -180,8 +182,10 @@ namespace FFXIVLooseTextureCompiler.PathOrganization {
         public List<string> BaseOverlayUVs { get { if (_baseOverlayUVs == null) { _baseOverlayUVs = new List<string>(); } return _baseOverlayUVs; } set => _baseOverlayUVs = value; }
         public List<System.Numerics.Vector4> BaseOverlayTints { get { if (_baseOverlayTints == null) { _baseOverlayTints = new List<System.Numerics.Vector4>(); } return _baseOverlayTints; } set => _baseOverlayTints = value; }
         public List<int> BaseOverlayBlendModes { get { if (_baseOverlayBlendModes == null) { _baseOverlayBlendModes = new List<int>(); } return _baseOverlayBlendModes; } set => _baseOverlayBlendModes = value; }
+        public List<float> BaseOverlaySkinToneMasks { get { if (_baseOverlaySkinToneMasks == null) { _baseOverlaySkinToneMasks = new List<float>(); } return _baseOverlaySkinToneMasks; } set => _baseOverlaySkinToneMasks = value; }
         public int BaseBlendMode { get => _baseBlendMode; set => _baseBlendMode = value; }
         public System.Numerics.Vector4 BaseTint { get => _baseTint; set => _baseTint = value; }
+        public float BaseSkinToneMask { get => _baseSkinToneMask; set => _baseSkinToneMask = value; }
         public List<string> NormalOverlays { get { if (_normalOverlays == null) { _normalOverlays = new List<string>(); } return _normalOverlays; } set => _normalOverlays = value; }
         public List<string> NormalOverlayUVs { get { if (_normalOverlayUVs == null) { _normalOverlayUVs = new List<string>(); } return _normalOverlayUVs; } set => _normalOverlayUVs = value; }
         public List<string> MaskOverlays { get { if (_maskOverlays == null) { _maskOverlays = new List<string>(); } return _maskOverlays; } set => _maskOverlays = value; }

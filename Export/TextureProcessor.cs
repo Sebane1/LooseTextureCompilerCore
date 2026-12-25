@@ -1213,6 +1213,44 @@ namespace FFXIVLooseTextureCompiler
             return outputGenerated;
         }
 
+        /// <summary>Collects the set's diffuse layers as suppression descriptors, resolved to the target UV.</summary>
+        private List<SkinToneSuppressionLayer> BuildSkinToneSuppression(TextureSet textureSet) {
+            // Eyes have no skin shader to suppress against.
+            if (textureSet.InternalBasePath.Contains("eye")) return null;
+            if (SkinToneSuppressor.GlobalStrength <= 0f) return null;
+
+            string targetUV = ImageManipulation.IdentifyTargetUV(textureSet.InternalBasePath);
+            var layers = new List<SkinToneSuppressionLayer>();
+
+            if (!string.IsNullOrEmpty(textureSet.Base)) {
+                string baseUV = textureSet.BaseUV;
+                if (string.IsNullOrEmpty(baseUV)) {
+                    baseUV = ImageManipulation.HasTextIdentifiers(textureSet.Base) ? ImageManipulation.IdentifyUV(textureSet.Base) : "";
+                } else if (baseUV.ToLower() == "none") {
+                    baseUV = "";
+                } else if (baseUV.ToLower() == "auto") {
+                    baseUV = ImageManipulation.IdentifyUV(textureSet.Base);
+                }
+                layers.Add(new SkinToneSuppressionLayer {
+                    ArtPath = ImageManipulation.ResolveLayerPathForTargetUV(textureSet.Base, baseUV, targetUV),
+                    Mask = Math.Clamp(textureSet.BaseSkinToneMask, 0f, 1f),
+                });
+            }
+
+            for (int j = 0; j < textureSet.BaseOverlays.Count; j++) {
+                string art = textureSet.BaseOverlays[j];
+                if (string.IsNullOrEmpty(art)) continue;
+                string uv = j < textureSet.BaseOverlayUVs.Count ? textureSet.BaseOverlayUVs[j] : "";
+                float mask = j < textureSet.BaseOverlaySkinToneMasks.Count ? textureSet.BaseOverlaySkinToneMasks[j] : 1f;
+                layers.Add(new SkinToneSuppressionLayer {
+                    ArtPath = ImageManipulation.ResolveLayerPathForTargetUV(art, uv, targetUV),
+                    Mask = Math.Clamp(mask, 0f, 1f),
+                });
+            }
+
+            return layers.Count > 0 ? layers : null;
+        }
+
         private bool NormalLogic(TextureSet textureSet, string normalDiskPath, bool skipTexExport)
         {
             bool outputGenerated = false;
@@ -1226,6 +1264,7 @@ namespace FFXIVLooseTextureCompiler
                 }
                 return !string.IsNullOrEmpty(textureSet.FinalNormal);
             }
+            List<SkinToneSuppressionLayer> skinToneSuppression = BuildSkinToneSuppression(textureSet);
             if (!string.IsNullOrEmpty(textureSet.FinalNormal) && !string.IsNullOrEmpty(textureSet.InternalNormalPath))
             {
                 if (_generateNormals && !textureSet.IgnoreNormalGeneration && !string.IsNullOrEmpty(textureSet.FinalBase))
@@ -1234,7 +1273,8 @@ namespace FFXIVLooseTextureCompiler
                     {
                         Task.Run(() => ExportTex(textureSet.FinalNormal, normalDiskPath, ExportType.MergeNormal,
                         textureSet.FinalBase, textureSet.NormalMask,
-                        textureSet.BackupTexturePaths != null ? textureSet.BackupTexturePaths.Normal : "", textureSet.NormalCorrection, !textureSet.InternalBasePath.Contains("eye") ? textureSet.FinalGlow : ""));
+                        textureSet.BackupTexturePaths != null ? textureSet.BackupTexturePaths.Normal : "", textureSet.NormalCorrection, !textureSet.InternalBasePath.Contains("eye") ? textureSet.FinalGlow : "",
+                        skinToneSuppression: skinToneSuppression));
                     }
                     outputGenerated = true;
                 }
@@ -1262,7 +1302,8 @@ namespace FFXIVLooseTextureCompiler
                             Task.Run(() => ExportTex(normalPath,
                             normalDiskPath, ExportType.MergeNormal, textureSet.FinalBase, textureSet.NormalMask,
                             (textureSet.BackupTexturePaths != null ? textureSet.BackupTexturePaths.Normal : ""),
-                            textureSet.NormalCorrection, !textureSet.InternalBasePath.Contains("eye") ? textureSet.FinalGlow : "", textureSet.InvertNormalGeneration));
+                            textureSet.NormalCorrection, !textureSet.InternalBasePath.Contains("eye") ? textureSet.FinalGlow : "", textureSet.InvertNormalGeneration,
+                            skinToneSuppression: skinToneSuppression));
                         }
                         outputGenerated = true;
                     }
@@ -1441,7 +1482,8 @@ namespace FFXIVLooseTextureCompiler
         }
         public async Task<bool> ExportTex(string inputFile, string outputFile, ExportType exportType = ExportType.None,
             string baseTextureNormal = "", string modifierMap = "", string layeringImage = "",
-            string normalCorrection = "", string alphaOverride = "", bool modifier = false, bool invertAlpha = false, bool dontInvertAlphaOverride = false)
+            string normalCorrection = "", string alphaOverride = "", bool modifier = false, bool invertAlpha = false, bool dontInvertAlphaOverride = false,
+            List<SkinToneSuppressionLayer> skinToneSuppression = null)
         {
             while (MemoryHelper.GetMaxSafeThreadsBasedOnRAM() <= _activeExportThreads)
             {
@@ -1544,7 +1586,7 @@ namespace FFXIVLooseTextureCompiler
                                 break;
                             case ExportType.MergeNormal:
                                 using (Bitmap mergeResult = ExportTypeMergeNormalAsBitmap(inputFile, outputFile, layeringImage, baseTextureNormal, modifierMap,
-                                normalCorrection, modifier, alphaOverride, invertAlpha))
+                                normalCorrection, modifier, alphaOverride, invertAlpha, skinToneSuppression))
                                 {
                                     if (mergeResult != null) ScaleAndConvertToTex(mergeResult, out data, exportBc7: false, actualUseGpu);
                                     else _asyncBenchLog.Enqueue($"  [Tex Error] ExportType.MergeNormal '{Path.GetFileName(outputFile)}' returned null bitmap!");
@@ -1940,7 +1982,8 @@ namespace FFXIVLooseTextureCompiler
         }
 
         private Bitmap ExportTypeMergeNormalAsBitmap(string inputFile, string outputFile, string layeringImage,
-            string baseTextureNormal, string modifierMap, string normalCorrection, bool modifier, string alphaOverride, bool invertAlpha)
+            string baseTextureNormal, string modifierMap, string normalCorrection, bool modifier, string alphaOverride, bool invertAlpha,
+            List<SkinToneSuppressionLayer> skinToneSuppression = null)
         {
             Bitmap output = null;
             if (!string.IsNullOrEmpty(baseTextureNormal))
@@ -1991,6 +2034,10 @@ namespace FFXIVLooseTextureCompiler
                                                 }
                                             }
                                         }
+                                    }
+                                    // Fade the merged normal's blue under overlay coverage, the DDT counterpart to Proteus's base-normal suppression.
+                                    if (skinToneSuppression != null && skinToneSuppression.Count > 0 && output != null) {
+                                        SkinToneSuppressor.Suppress(output, skinToneSuppression, baseTexture);
                                     }
                                     if (!string.IsNullOrEmpty(normalCorrection))
                                     {
