@@ -2697,15 +2697,19 @@ namespace FFXIVLooseTextureCompiler
             sw.Stop();
             _asyncBenchLog.Enqueue($"    [None Detail] RawGpuPath Setup={setupMs}ms, Composite={compositeMs}ms");
 
-            // Swizzle BGRA → RGBA for RgbaBytesToTex
-            for (int i = 0; i < bgraPixels.Length; i += 4) {
-                byte tmp = bgraPixels[i];
-                bgraPixels[i] = bgraPixels[i + 2];
-                bgraPixels[i + 2] = tmp;
-            }
-
             byte[] texData;
-            PenumbraTextureImporter.RgbaBytesToTex(bgraPixels, outW, outH, out texData, exportBc7, useGpu);
+            if (exportBc7) {
+                // Swizzle BGRA → RGBA for RgbaBytesToTex
+                for (int i = 0; i < bgraPixels.Length; i += 4) {
+                    byte tmp = bgraPixels[i];
+                    bgraPixels[i] = bgraPixels[i + 2];
+                    bgraPixels[i + 2] = tmp;
+                }
+                PenumbraTextureImporter.RgbaBytesToTex(bgraPixels, outW, outH, out texData, exportBc7, useGpu);
+            } else {
+                // Uncompressed .tex stores BGRA directly, so the cancelling swizzles become one copy.
+                PenumbraTextureImporter.BgraBytesToTex(bgraPixels, outW, outH, out texData);
+            }
             return texData;
         }
 

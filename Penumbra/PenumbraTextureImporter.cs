@@ -72,6 +72,17 @@ public static class PenumbraTextureImporter {
         return true;
     }
 
+    /// <summary>Builds an uncompressed .tex from BGRA pixels in a single copy since the file format is already BGRA.</summary>
+    public static bool BgraBytesToTex(byte[] bgra, int width, int height, out byte[] texData) {
+        texData = Array.Empty<byte>();
+        if (bgra == null || bgra.Length != width * height * 4) return false;
+
+        texData = new byte[80 + width * height * 4];
+        WriteHeader(texData, width, height);
+        Buffer.BlockCopy(bgra, 0, texData, 80, bgra.Length);
+        return true;
+    }
+
     public static bool PngToTex(string inputFile, out byte[] texData, bool exportBc7 = false, bool useGpu = true) {
         using (var file = File.OpenRead(inputFile)) {
             return PngToTex(file, out texData, exportBc7, useGpu);
