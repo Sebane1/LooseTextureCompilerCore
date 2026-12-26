@@ -38,6 +38,10 @@ namespace FFXIVLooseTextureCompiler
         private ConcurrentDictionary<string, Bitmap> _normalCache;
         private ConcurrentDictionary<string, Bitmap> _maskCache;
         private ConcurrentDictionary<string, Bitmap> _glowCache;
+        private ConcurrentDictionary<string, long> _normalOrder = new ConcurrentDictionary<string, long>();
+        private ConcurrentDictionary<string, long> _maskOrder = new ConcurrentDictionary<string, long>();
+        private ConcurrentDictionary<string, long> _glowOrder = new ConcurrentDictionary<string, long>();
+        private static long _bitmapCacheSeq;
         private ConcurrentDictionary<string, string> _xnormalCache;
         private XNormal _xnormal;
         private List<KeyValuePair<string, string>> _textureSetQueue;
@@ -87,13 +91,24 @@ namespace FFXIVLooseTextureCompiler
             return TexIO.ResolveBitmap(inputFile, noAlpha);
         }
 
-        private void AddToBitmapCache(ConcurrentDictionary<string, Bitmap> cache, string key, Bitmap bitmap)
+        private void AddToBitmapCache(ConcurrentDictionary<string, Bitmap> cache, ConcurrentDictionary<string, long> order, string key, Bitmap bitmap)
         {
             if (cache.Count >= ComputeSharpLayering.CacheEntryLimit)
             {
-                string firstKey = cache.Keys.First();
-                if (cache.TryRemove(firstKey, out Bitmap old) && old != null) old.Dispose();
+                // Evict the least recently inserted entry instead of an arbitrary dictionary key.
+                string oldestKey = null;
+                long oldestSeq = long.MaxValue;
+                foreach (var kvp in order)
+                {
+                    if (kvp.Value < oldestSeq) { oldestSeq = kvp.Value; oldestKey = kvp.Key; }
+                }
+                if (oldestKey != null)
+                {
+                    order.TryRemove(oldestKey, out _);
+                    if (cache.TryRemove(oldestKey, out Bitmap old) && old != null) old.Dispose();
+                }
             }
+            order[key] = Interlocked.Increment(ref _bitmapCacheSeq);
             cache.TryAdd(key, bitmap);
         }
 
@@ -396,12 +411,11 @@ namespace FFXIVLooseTextureCompiler
                 if (_normalCache != null) { foreach (var item in _normalCache.Values) item?.Dispose(); _normalCache.Clear(); }
                 if (_maskCache != null) { foreach (var item in _maskCache.Values) item?.Dispose(); _maskCache.Clear(); }
                 if (_glowCache != null) { foreach (var item in _glowCache.Values) item?.Dispose(); _glowCache.Clear(); }
+                _normalOrder.Clear();
+                _maskOrder.Clear();
+                _glowOrder.Clear();
                 _mtrlCache?.Clear();
 
-                foreach (TextureSet textureSet in textureSetList)
-                {
-                    textureSet.CancelCleanup();
-                }
                 _xnormalCache?.Clear();
                 _redirectionCache?.Clear();
                 _normalCache = new ConcurrentDictionary<string, Bitmap>();
@@ -1023,10 +1037,6 @@ namespace FFXIVLooseTextureCompiler
                 }
                 // Trim the memory filesystem once the export completes so RAM drops early.
                 TexIO.VirtualFileSystem.TrimAfterExport();
-                foreach (TextureSet textureSet in textureSetList)
-                {
-                    textureSet.CleanTempFiles();
-                }
 
                 while (_asyncBenchLog.TryDequeue(out string asyncLog)) {
                     benchLog.AppendLine(asyncLog);
@@ -1822,7 +1832,7 @@ namespace FFXIVLooseTextureCompiler
                                         using (Bitmap resizedGlowMap = ImageManipulation.Resize(glowMapBitmap, bitmap.Width, bitmap.Height))
                                         {
                                             Bitmap glowBitmap = MapWriting.CalculateBase(image, resizedGlowMap);
-                                            AddToBitmapCache(_glowCache, descriminator, glowBitmap);
+                                            AddToBitmapCache(_glowCache, _glowOrder, descriminator, glowBitmap);
                                             return TexIO.NewBitmap(glowBitmap);
                                         }
                                     }
@@ -1835,14 +1845,14 @@ namespace FFXIVLooseTextureCompiler
                                     using (Bitmap glowMapBitmap = ResolveBitmapScaled(glowMap))
                                     {
                                         Bitmap glowBitmap = MapWriting.CalculateBase(bitmap, glowMapBitmap);
-                                        AddToBitmapCache(_glowCache, descriminator, glowBitmap);
+                                        AddToBitmapCache(_glowCache, _glowOrder, descriminator, glowBitmap);
                                         return TexIO.NewBitmap(glowBitmap);
                                     }
                                 }
                                 else
                                 {
                                     // If there is no glow map to merge, simply return the base bitmap
-                                    AddToBitmapCache(_glowCache, descriminator, bitmap);
+                                    AddToBitmapCache(_glowCache, _glowOrder, descriminator, bitmap);
                                     return TexIO.NewBitmap(bitmap);
                                 }
                             }
@@ -1871,7 +1881,7 @@ namespace FFXIVLooseTextureCompiler
                             using (Bitmap maskBitmap = ResolveBitmapScaled(mask))
                             {
                                 Bitmap glowBitmap = MapWriting.CalculateEyeMulti(bitmap, maskBitmap);
-                                AddToBitmapCache(_glowCache, descriminator, glowBitmap);
+                                AddToBitmapCache(_glowCache, _glowOrder, descriminator, glowBitmap);
                                 return TexIO.NewBitmap(glowBitmap);
                             }
                         }
@@ -1920,7 +1930,7 @@ namespace FFXIVLooseTextureCompiler
                                     }
                                 }
 
-                                AddToBitmapCache(_glowCache, descriminator, maskChannelMap);
+                                AddToBitmapCache(_glowCache, _glowOrder, descriminator, maskChannelMap);
                                 return TexIO.NewBitmap(maskChannelMap);
                             }
                         }
@@ -1973,7 +1983,7 @@ namespace FFXIVLooseTextureCompiler
                                 output.Dispose();
                                 output = layered;
                             }
-                            AddToBitmapCache(_normalCache, cacheKey, output);
+                            AddToBitmapCache(_normalCache, _normalOrder, cacheKey, output);
                         }
                     }
                 }
@@ -2037,7 +2047,7 @@ namespace FFXIVLooseTextureCompiler
                                 }
                                 generatedMulti.Dispose();
                             }
-                            AddToBitmapCache(_maskCache, cacheKey, mask);
+                            AddToBitmapCache(_maskCache, _maskOrder, cacheKey, mask);
                             return TexIO.NewBitmap(mask);
                         }
                     }
@@ -2121,7 +2131,7 @@ namespace FFXIVLooseTextureCompiler
                                     }
                                     if (output != null)
                                     {
-                                        AddToBitmapCache(_normalCache, baseTextureNormal, output);
+                                        AddToBitmapCache(_normalCache, _normalOrder, baseTextureNormal, output);
                                         return TexIO.NewBitmap(output);
                                     }
                                 }
@@ -2265,7 +2275,7 @@ namespace FFXIVLooseTextureCompiler
                                     if (output != null)
                                     {
                                         TexIO.SaveBitmap(output, stream);
-                                        AddToBitmapCache(_normalCache, baseTextureNormal, output);
+                                        AddToBitmapCache(_normalCache, _normalOrder, baseTextureNormal, output);
                                     }
                                 }
                             }
@@ -2325,7 +2335,7 @@ namespace FFXIVLooseTextureCompiler
                                 generatedMulti.Dispose();
                             }
                             TexIO.SaveBitmap(mask, stream);
-                            AddToBitmapCache(_maskCache, inputFile, mask);
+                            AddToBitmapCache(_maskCache, _maskOrder, inputFile, mask);
                         }
                     }
                 }
@@ -2374,7 +2384,7 @@ namespace FFXIVLooseTextureCompiler
                                 output.Dispose();
                                 output = layered;
                             }
-                            AddToBitmapCache(_normalCache, inputFile, output);
+                            AddToBitmapCache(_normalCache, _normalOrder, inputFile, output);
                         }
                     }
                 }
@@ -2412,7 +2422,7 @@ namespace FFXIVLooseTextureCompiler
                             {
                                 Bitmap maskChannelMap = MapWriting.CalculateMulti(bitmap, maskBitmap);
                                 TexIO.SaveBitmap(maskChannelMap, stream);
-                                AddToBitmapCache(_glowCache, descriminator, maskChannelMap);
+                                AddToBitmapCache(_glowCache, _glowOrder, descriminator, maskChannelMap);
                             }
                         }
                     }
@@ -2441,7 +2451,7 @@ namespace FFXIVLooseTextureCompiler
                             {
                                 Bitmap glowBitmap = MapWriting.CalculateEyeMulti(bitmap, maskBitmap);
                                 TexIO.SaveBitmap(glowBitmap, stream);
-                                AddToBitmapCache(_glowCache, descriminator, glowBitmap);
+                                AddToBitmapCache(_glowCache, _glowOrder, descriminator, glowBitmap);
                             }
                         }
                     }
@@ -2488,7 +2498,7 @@ namespace FFXIVLooseTextureCompiler
                                         {
                                             Bitmap glowBitmap = MapWriting.CalculateBase(image, resizedGlowMap);
                                             TexIO.SaveBitmap(glowBitmap, stream);
-                                            AddToBitmapCache(_glowCache, descriminator, glowBitmap);
+                                            AddToBitmapCache(_glowCache, _glowOrder, descriminator, glowBitmap);
                                         }
                                     }
                                 }
@@ -2501,13 +2511,13 @@ namespace FFXIVLooseTextureCompiler
                                     {
                                         Bitmap glowBitmap = MapWriting.CalculateBase(bitmap, glowMapBitmap);
                                         TexIO.SaveBitmap(glowBitmap, stream);
-                                        AddToBitmapCache(_glowCache, descriminator, glowBitmap);
+                                        AddToBitmapCache(_glowCache, _glowOrder, descriminator, glowBitmap);
                                     }
                                 }
                                 else
                                 {
                                     TexIO.SaveBitmap(bitmap, stream);
-                                    AddToBitmapCache(_glowCache, descriminator, bitmap);
+                                    AddToBitmapCache(_glowCache, _glowOrder, descriminator, bitmap);
                                 }
                             }
                         }

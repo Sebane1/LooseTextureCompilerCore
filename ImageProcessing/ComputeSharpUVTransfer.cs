@@ -445,82 +445,219 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             return result;
         }
 
-        private static System.Collections.Concurrent.ConcurrentDictionary<string, (int Width, int Height, ComputeSharp.Rgba64[] Data)> _gpuMapCache = new System.Collections.Concurrent.ConcurrentDictionary<string, (int, int, ComputeSharp.Rgba64[])>();
-        private static System.Collections.Concurrent.ConcurrentDictionary<string, ReadOnlyTexture2D<ComputeSharp.Rgba64, float4>> _gpuResidentMapCache = new System.Collections.Concurrent.ConcurrentDictionary<string, ReadOnlyTexture2D<ComputeSharp.Rgba64, float4>>();
+        // Combined CPU+GPU cache for 16-bit transfer maps. The previous design kept two unbounded
+        // dictionaries (Rgba64[] arrays and resident VRAM textures) that were only cleared
+        // wholesale at plugin unload. Rgba64 is 8 bytes/px, so a few dozen distinct route map
+        // paths could pin hundreds of MB of RAM plus the same again in VRAM.
+        private const long GpuMapCacheMaxBytes = 1024L * 1024 * 1024;
+        private static readonly object _mapCacheLock = new object();
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, MapCacheEntry> _gpuMapCache = new System.Collections.Concurrent.ConcurrentDictionary<string, MapCacheEntry>();
 
-        // Pool intermediate buffers per resolution to avoid 64MB VRAM allocations on every call
-        [ThreadStatic]
-        private static System.Collections.Generic.Dictionary<(int, int), (ReadWriteTexture2D<Bgra32, float4> DestRgb, ReadWriteTexture2D<Bgra32, float4> DestAlpha, ReadWriteTexture2D<Bgra32, float4> PingRgb, ReadWriteTexture2D<Bgra32, float4> PingAlpha)> _gpuBufferPool;
-
-        private static (ReadWriteTexture2D<Bgra32, float4> DestRgb, ReadWriteTexture2D<Bgra32, float4> DestAlpha, ReadWriteTexture2D<Bgra32, float4> PingRgb, ReadWriteTexture2D<Bgra32, float4> PingAlpha) GetPooledBuffers(int width, int height) {
-            if (_gpuBufferPool == null) _gpuBufferPool = new System.Collections.Generic.Dictionary<(int, int), (ReadWriteTexture2D<Bgra32, float4>, ReadWriteTexture2D<Bgra32, float4>, ReadWriteTexture2D<Bgra32, float4>, ReadWriteTexture2D<Bgra32, float4>)>();
-            
-            var key = (width, height);
-            if (!_gpuBufferPool.TryGetValue(key, out var buffers)) {
-                var device = GraphicsDevice.GetDefault();
-                buffers = (
-                    device.AllocateReadWriteTexture2D<Bgra32, float4>(width, height),
-                    device.AllocateReadWriteTexture2D<Bgra32, float4>(width, height),
-                    device.AllocateReadWriteTexture2D<Bgra32, float4>(width, height),
-                    device.AllocateReadWriteTexture2D<Bgra32, float4>(width, height)
-                );
-                _gpuBufferPool[key] = buffers;
-            }
-            return buffers;
-        }
-
-        public static void ClearCache() {
-            _gpuMapCache.Clear();
-            foreach (var kvp in _gpuResidentMapCache) {
-                try { kvp.Value.Dispose(); } catch { }
-            }
-            _gpuResidentMapCache.Clear();
-            // Dispose the ThreadStatic GPU buffer pool for the calling thread
-            DisposeThreadBufferPool();
+        private sealed class MapCacheEntry {
+            public int Width;
+            public int Height;
+            public ComputeSharp.Rgba64[] Data;
+            public ReadOnlyTexture2D<ComputeSharp.Rgba64, float4> Resident;
+            public int PinCount;
+            public long LastAccessTicks;
+            public long Bytes => Data != null ? Data.LongLength * 8L : 0L;
+            public long FootprintBytes => Resident != null ? Bytes * 2 : Bytes;
         }
 
         /// <summary>
-        /// Disposes the ThreadStatic GPU buffer pool on the calling thread.
-        /// Called from ClearCache and should be called from any worker thread before it exits.
+        /// Returns a cache entry with its pin already taken; the caller must call ReleaseMap.
+        /// The pin is held atomically with the lookup/insert so a concurrent eviction can never
+        /// take (and dispose) the entry while it is in use.
         /// </summary>
-        public static void DisposeThreadBufferPool() {
-            if (_gpuBufferPool != null) {
-                foreach (var kvp in _gpuBufferPool) {
-                    try { kvp.Value.DestRgb?.Dispose(); } catch { }
-                    try { kvp.Value.DestAlpha?.Dispose(); } catch { }
-                    try { kvp.Value.PingRgb?.Dispose(); } catch { }
-                    try { kvp.Value.PingAlpha?.Dispose(); } catch { }
+        private static MapCacheEntry GetOrLoadMapPinned(string transferMapPath) {
+            lock (_mapCacheLock) {
+                if (_gpuMapCache.TryGetValue(transferMapPath, out MapCacheEntry existing)) {
+                    existing.PinCount++;
+                    existing.LastAccessTicks = DateTime.UtcNow.Ticks;
+                    return existing;
                 }
+            }
+            using (var transferMapImage = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgba64>(transferMapPath)) {
+                int width = transferMapImage.Width;
+                int height = transferMapImage.Height;
+                ComputeSharp.Rgba64[] mapArray = new ComputeSharp.Rgba64[width * height];
+
+                transferMapImage.ProcessPixelRows(accessor => {
+                    for (int y = 0; y < accessor.Height; y++) {
+                        var rowSpan = accessor.GetRowSpan(y);
+                        var targetSpan = new Span<ComputeSharp.Rgba64>(mapArray, y * width, width);
+                        MemoryMarshal.Cast<SixLabors.ImageSharp.PixelFormats.Rgba64, ComputeSharp.Rgba64>(rowSpan).CopyTo(targetSpan);
+                    }
+                });
+
+                MapCacheEntry entry = new MapCacheEntry {
+                    Width = width,
+                    Height = height,
+                    Data = mapArray,
+                    PinCount = 1,
+                    LastAccessTicks = DateTime.UtcNow.Ticks,
+                };
+                lock (_mapCacheLock) {
+                    MapCacheEntry stored = _gpuMapCache.GetOrAdd(transferMapPath, entry);
+                    if (ReferenceEquals(stored, entry)) {
+                        EvictMapsLocked();
+                    } else {
+                        // Another thread loaded the same map first; keep theirs and drop ours.
+                        stored.PinCount++;
+                        stored.LastAccessTicks = DateTime.UtcNow.Ticks;
+                    }
+                    return stored;
+                }
+            }
+        }
+
+        /// <summary>Releases a pin taken by GetOrLoadMapPinned; the entry becomes evictable again at zero.</summary>
+        private static void ReleaseMap(MapCacheEntry entry) {
+            lock (_mapCacheLock) {
+                if (entry.PinCount > 0) entry.PinCount--;
+            }
+        }
+
+        /// <summary>Evicts least-recently-used unpinned entries until the cache fits its byte ceiling. Caller holds _mapCacheLock.</summary>
+        private static void EvictMapsLocked() {
+            long total = 0;
+            foreach (MapCacheEntry e in _gpuMapCache.Values) total += e.FootprintBytes;
+            if (total <= GpuMapCacheMaxBytes) return;
+            var ordered = new List<KeyValuePair<string, MapCacheEntry>>(_gpuMapCache);
+            ordered.Sort((a, b) => a.Value.LastAccessTicks.CompareTo(b.Value.LastAccessTicks));
+            foreach (var kvp in ordered) {
+                if (total <= GpuMapCacheMaxBytes) break;
+                if (kvp.Value.PinCount > 0) continue;
+                if (_gpuMapCache.TryRemove(kvp.Key, out MapCacheEntry removed)) {
+                    total -= removed.FootprintBytes;
+                    try { removed.Resident?.Dispose(); } catch { }
+                    removed.Resident = null;
+                    removed.Data = null;
+                }
+            }
+        }
+
+        /// <summary>Lazily uploads the map's CPU pixels to a resident VRAM texture. Caller must hold the entry's pin.</summary>
+        private static ReadOnlyTexture2D<ComputeSharp.Rgba64, float4> EnsureResidentMap(MapCacheEntry entry) {
+            lock (_mapCacheLock) {
+                if (entry.Resident == null) {
+                    var device = GraphicsDevice.GetDefault();
+                    ReadOnlyTexture2D<ComputeSharp.Rgba64, float4> texture = device.AllocateReadOnlyTexture2D<ComputeSharp.Rgba64, float4>(entry.Width, entry.Height);
+                    texture.CopyFrom(entry.Data);
+                    entry.Resident = texture;
+                }
+                return entry.Resident;
+            }
+        }
+
+        // Shared pool of intermediate buffers per resolution with an in-use slot and a byte
+        // ceiling. The previous [ThreadStatic] pool stranded four full-resolution textures per
+        // worker thread per resolution: ClearCache() could only dispose the calling thread's
+        // pool, and thread-pool workers live for the life of the process.
+        private sealed class PooledBuffers {
+            public ReadWriteTexture2D<Bgra32, float4> DestRgb;
+            public ReadWriteTexture2D<Bgra32, float4> DestAlpha;
+            public ReadWriteTexture2D<Bgra32, float4> PingRgb;
+            public ReadWriteTexture2D<Bgra32, float4> PingAlpha;
+            public bool InUse;
+            public bool Pooled;
+            public long LastAccessTicks;
+            public long Bytes;
+            public void DisposeAll() {
+                try { DestRgb?.Dispose(); } catch { }
+                try { DestAlpha?.Dispose(); } catch { }
+                try { PingRgb?.Dispose(); } catch { }
+                try { PingAlpha?.Dispose(); } catch { }
+            }
+        }
+
+        private const long GpuBufferPoolMaxBytes = 1024L * 1024 * 1024;
+        private static readonly object _bufferPoolLock = new object();
+        private static readonly Dictionary<(int, int), PooledBuffers> _gpuBufferPool = new Dictionary<(int, int), PooledBuffers>();
+
+        private static PooledBuffers AcquirePooledBuffers(int width, int height) {
+            var key = (width, height);
+            lock (_bufferPoolLock) {
+                if (_gpuBufferPool.TryGetValue(key, out PooledBuffers existing) && !existing.InUse) {
+                    existing.InUse = true;
+                    existing.LastAccessTicks = DateTime.UtcNow.Ticks;
+                    return existing;
+                }
+            }
+            // No free pooled entry: allocate a private set. It becomes the pool entry when the
+            // key is vacant; otherwise it stays private and the caller disposes it on release.
+            var device = GraphicsDevice.GetDefault();
+            PooledBuffers buffers = new PooledBuffers {
+                DestRgb = device.AllocateReadWriteTexture2D<Bgra32, float4>(width, height),
+                DestAlpha = device.AllocateReadWriteTexture2D<Bgra32, float4>(width, height),
+                PingRgb = device.AllocateReadWriteTexture2D<Bgra32, float4>(width, height),
+                PingAlpha = device.AllocateReadWriteTexture2D<Bgra32, float4>(width, height),
+                Bytes = (long)width * height * 16,
+                LastAccessTicks = DateTime.UtcNow.Ticks,
+            };
+            lock (_bufferPoolLock) {
+                if (!_gpuBufferPool.ContainsKey(key)) {
+                    buffers.Pooled = true;
+                    buffers.InUse = true;
+                    _gpuBufferPool[key] = buffers;
+                }
+            }
+            EvictBufferPoolIfNeeded();
+            return buffers;
+        }
+
+        private static void ReleasePooledBuffers((int Width, int Height) key, PooledBuffers buffers) {
+            lock (_bufferPoolLock) {
+                if (buffers.Pooled) {
+                    buffers.InUse = false;
+                    buffers.LastAccessTicks = DateTime.UtcNow.Ticks;
+                } else {
+                    buffers.DisposeAll();
+                }
+            }
+        }
+
+        private static void EvictBufferPoolIfNeeded() {
+            lock (_bufferPoolLock) {
+                long total = 0;
+                foreach (PooledBuffers b in _gpuBufferPool.Values) total += b.Bytes;
+                if (total <= GpuBufferPoolMaxBytes) return;
+                var ordered = new List<KeyValuePair<(int, int), PooledBuffers>>(_gpuBufferPool);
+                ordered.Sort((a, b) => a.Value.LastAccessTicks.CompareTo(b.Value.LastAccessTicks));
+                foreach (var kvp in ordered) {
+                    if (total <= GpuBufferPoolMaxBytes) break;
+                    if (kvp.Value.InUse) continue;
+                    if (_gpuBufferPool.Remove(kvp.Key)) {
+                        total -= kvp.Value.Bytes;
+                        kvp.Value.DisposeAll();
+                    }
+                }
+            }
+        }
+
+        public static void ClearCache() {
+            lock (_mapCacheLock) {
+                foreach (MapCacheEntry e in _gpuMapCache.Values) {
+                    try { e.Resident?.Dispose(); } catch { }
+                    e.Resident = null;
+                    e.Data = null;
+                }
+                _gpuMapCache.Clear();
+            }
+            // Dispose every pooled buffer set; the shared pool is reachable from any thread,
+            // unlike the old [ThreadStatic] pool ClearCache could only partially free.
+            lock (_bufferPoolLock) {
+                foreach (PooledBuffers b in _gpuBufferPool.Values) b.DisposeAll();
                 _gpuBufferPool.Clear();
-                _gpuBufferPool = null;
             }
         }
 
         public static Bitmap ApplyTransferMapFast(Bitmap sourceTexture, string transferMapPath, bool useBilinear) {
-            if (!_gpuMapCache.TryGetValue(transferMapPath, out var cachedMap)) {
-                using (var transferMapImage = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgba64>(transferMapPath)) {
-                    int width = transferMapImage.Width;
-                    int height = transferMapImage.Height;
-                    ComputeSharp.Rgba64[] mapArray = new ComputeSharp.Rgba64[width * height];
-                    
-                    transferMapImage.ProcessPixelRows(accessor => {
-                        for (int y = 0; y < accessor.Height; y++) {
-                            var rowSpan = accessor.GetRowSpan(y);
-                            var targetSpan = new Span<ComputeSharp.Rgba64>(mapArray, y * width, width);
-                            MemoryMarshal.Cast<SixLabors.ImageSharp.PixelFormats.Rgba64, ComputeSharp.Rgba64>(rowSpan).CopyTo(targetSpan);
-                        }
-                    });
-                    
-                    cachedMap = (width, height, mapArray);
-                    _gpuMapCache[transferMapPath] = cachedMap;
-                }
-            }
-
+            MapCacheEntry mapEntry = GetOrLoadMapPinned(transferMapPath);
             var device = GraphicsDevice.GetDefault();
 
-            int destWidth = cachedMap.Width;
-            int destHeight = cachedMap.Height;
-            int totalPixels = destWidth * destHeight;
+            int destWidth = mapEntry.Width;
+            int destHeight = mapEntry.Height;
             Bitmap result = new Bitmap(destWidth, destHeight, PixelFormat.Format32bppArgb);
             
             LockBitmap srcLock = new LockBitmap(sourceTexture);
@@ -528,17 +665,13 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             srcLock.LockBits();
             destLock.LockBits();
 
+            var pooledKey = (destWidth, destHeight);
+            PooledBuffers pooled = AcquirePooledBuffers(destWidth, destHeight);
             try {
                 // Cache the transfer map on the GPU so repeat calls skip the CPU→GPU upload
-                if (!_gpuResidentMapCache.TryGetValue(transferMapPath, out var gpuMap)) {
-                    gpuMap = device.AllocateReadOnlyTexture2D<ComputeSharp.Rgba64, float4>(destWidth, destHeight);
-                    gpuMap.CopyFrom(cachedMap.Data);
-                    _gpuResidentMapCache[transferMapPath] = gpuMap;
-                }
+                ReadOnlyTexture2D<ComputeSharp.Rgba64, float4> gpuMap = EnsureResidentMap(mapEntry);
 
                 using ReadWriteTexture2D<Bgra32, float4> gpuSourceRw = device.AllocateReadWriteTexture2D<Bgra32, float4>(sourceTexture.Width, sourceTexture.Height);
-                using ReadWriteTexture2D<Bgra32, float4> gpuSourcePing = device.AllocateReadWriteTexture2D<Bgra32, float4>(sourceTexture.Width, sourceTexture.Height);
-                var pooled = GetPooledBuffers(destWidth, destHeight);
                 var gpuDestRgb = pooled.DestRgb;
                 var gpuDestAlpha = pooled.DestAlpha;
                 var gpuPingRgb = pooled.PingRgb;
@@ -575,10 +708,11 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
 
                 Span<Bgra32> destSpan = MemoryMarshal.Cast<byte, Bgra32>(new Span<byte>(destLock.Pixels));
                 gpuPingRgb.CopyTo(destSpan);
-            }
-            finally {
+            } finally {
                 srcLock.UnlockBits();
                 destLock.UnlockBits();
+                ReleasePooledBuffers(pooledKey, pooled);
+                ReleaseMap(mapEntry);
             }
 
             return result;
@@ -594,32 +728,23 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             // Only handle formats we can load directly
             if (ext == ".tex" || ext == ".dds" || ext == ".ltct") return false;
 
+            // Take the map with its pin held so the entry cannot be evicted mid-transfer, and
+            // release it no matter how the body exits (including early returns and exceptions).
+            MapCacheEntry mapEntry = GetOrLoadMapPinned(transferMapPath);
+            try {
+                return TransferFileCore(inputPath, outputPath, transferMapPath, useBilinear, mapEntry);
+            } finally {
+                ReleaseMap(mapEntry);
+            }
+        }
+
+        private static bool TransferFileCore(string inputPath, string outputPath, string transferMapPath, bool useBilinear, MapCacheEntry mapEntry) {
             var totalSw = System.Diagnostics.Stopwatch.StartNew();
             var phaseSw = System.Diagnostics.Stopwatch.StartNew();
 
-            // Load and cache transfer map data (same as ApplyTransferMapFast)
-            if (!_gpuMapCache.TryGetValue(transferMapPath, out var cachedMap)) {
-                using (var transferMapImage = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgba64>(transferMapPath)) {
-                    int w = transferMapImage.Width;
-                    int h = transferMapImage.Height;
-                    ComputeSharp.Rgba64[] mapArray = new ComputeSharp.Rgba64[w * h];
-                    
-                    transferMapImage.ProcessPixelRows(accessor => {
-                        for (int y = 0; y < accessor.Height; y++) {
-                            var rowSpan = accessor.GetRowSpan(y);
-                            var targetSpan = new Span<ComputeSharp.Rgba64>(mapArray, y * w, w);
-                            MemoryMarshal.Cast<SixLabors.ImageSharp.PixelFormats.Rgba64, ComputeSharp.Rgba64>(rowSpan).CopyTo(targetSpan);
-                        }
-                    });
-                    
-                    cachedMap = (w, h, mapArray);
-                    _gpuMapCache[transferMapPath] = cachedMap;
-                }
-            }
-
             var device = GraphicsDevice.GetDefault();
-            int destWidth = cachedMap.Width;
-            int destHeight = cachedMap.Height;
+            int destWidth = mapEntry.Width;
+            int destHeight = mapEntry.Height;
             int totalPixels = destWidth * destHeight;
 
             long mapCacheMs = phaseSw.ElapsedMilliseconds;
@@ -656,52 +781,51 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             // Result buffer — no Bitmap!
             byte[] resultPixels = new byte[totalPixels * 4];
 
-            // Cache the transfer map on the GPU
-            if (!_gpuResidentMapCache.TryGetValue(transferMapPath, out var gpuMap)) {
-                gpuMap = device.AllocateReadOnlyTexture2D<ComputeSharp.Rgba64, float4>(destWidth, destHeight);
-                gpuMap.CopyFrom(cachedMap.Data);
-                _gpuResidentMapCache[transferMapPath] = gpuMap;
-            }
-
             using ReadWriteTexture2D<Bgra32, float4> gpuSourceRw = device.AllocateReadWriteTexture2D<Bgra32, float4>(srcWidth, srcHeight);
-            using ReadWriteTexture2D<Bgra32, float4> gpuSourcePing = device.AllocateReadWriteTexture2D<Bgra32, float4>(srcWidth, srcHeight);
-            var pooled = GetPooledBuffers(destWidth, destHeight);
-            var gpuDestRgb = pooled.DestRgb;
-            var gpuDestAlpha = pooled.DestAlpha;
-            var gpuPingRgb = pooled.PingRgb;
-            var gpuPingAlpha = pooled.PingAlpha;
-            
             ReadOnlySpan<Bgra32> srcSpan = MemoryMarshal.Cast<byte, Bgra32>(srcPixels);
             gpuSourceRw.CopyFrom(srcSpan);
 
-            device.For(destWidth, destHeight, new ApplyTransferMapCombinedShader(
-                gpuSourceRw,
-                gpuMap,
-                gpuDestRgb,
-                gpuDestAlpha,
-                destWidth,
-                srcWidth,
-                srcHeight,
-                useBilinear ? 1 : 0
-            ));
+            var pooledKey = (destWidth, destHeight);
+            PooledBuffers pooled = AcquirePooledBuffers(destWidth, destHeight);
+            try {
+                // Cache the transfer map on the GPU
+                ReadOnlyTexture2D<ComputeSharp.Rgba64, float4> gpuMap = EnsureResidentMap(mapEntry);
+                var gpuDestRgb = pooled.DestRgb;
+                var gpuDestAlpha = pooled.DestAlpha;
+                var gpuPingRgb = pooled.PingRgb;
+                var gpuPingAlpha = pooled.PingAlpha;
 
-            // Mathematically detect both exterior boundaries and interior UV stitches, and carve them out
-            device.For(destWidth, destHeight, new HealUvSeamsShader(gpuMap, gpuDestRgb, gpuDestAlpha, destWidth, destHeight, srcWidth, srcHeight));
+                device.For(destWidth, destHeight, new ApplyTransferMapCombinedShader(
+                    gpuSourceRw,
+                    gpuMap,
+                    gpuDestRgb,
+                    gpuDestAlpha,
+                    destWidth,
+                    srcWidth,
+                    srcHeight,
+                    useBilinear ? 1 : 0
+                ));
 
-            for (int i = 0; i < UVTransferMap.EdgePadding; i++) {
-                if (i % 2 == 0) {
-                    device.For(destWidth, destHeight, new DilateEdgesShader(gpuDestRgb, gpuPingRgb, destWidth, destHeight));
-                    device.For(destWidth, destHeight, new DilateEdgesShader(gpuDestAlpha, gpuPingAlpha, destWidth, destHeight));
-                } else {
-                    device.For(destWidth, destHeight, new DilateEdgesShader(gpuPingRgb, gpuDestRgb, destWidth, destHeight));
-                    device.For(destWidth, destHeight, new DilateEdgesShader(gpuPingAlpha, gpuDestAlpha, destWidth, destHeight));
+                // Mathematically detect both exterior boundaries and interior UV stitches, and carve them out
+                device.For(destWidth, destHeight, new HealUvSeamsShader(gpuMap, gpuDestRgb, gpuDestAlpha, destWidth, destHeight, srcWidth, srcHeight));
+
+                for (int i = 0; i < UVTransferMap.EdgePadding; i++) {
+                    if (i % 2 == 0) {
+                        device.For(destWidth, destHeight, new DilateEdgesShader(gpuDestRgb, gpuPingRgb, destWidth, destHeight));
+                        device.For(destWidth, destHeight, new DilateEdgesShader(gpuDestAlpha, gpuPingAlpha, destWidth, destHeight));
+                    } else {
+                        device.For(destWidth, destHeight, new DilateEdgesShader(gpuPingRgb, gpuDestRgb, destWidth, destHeight));
+                        device.For(destWidth, destHeight, new DilateEdgesShader(gpuPingAlpha, gpuDestAlpha, destWidth, destHeight));
+                    }
                 }
+
+                device.For(destWidth, destHeight, new MergeRgbAndAlphaShader(gpuDestRgb, gpuDestAlpha, gpuPingRgb, destWidth));
+
+                Span<Bgra32> destSpan = MemoryMarshal.Cast<byte, Bgra32>(resultPixels);
+                gpuPingRgb.CopyTo(destSpan);
+            } finally {
+                ReleasePooledBuffers(pooledKey, pooled);
             }
-
-            device.For(destWidth, destHeight, new MergeRgbAndAlphaShader(gpuDestRgb, gpuDestAlpha, gpuPingRgb, destWidth));
-
-            Span<Bgra32> destSpan = MemoryMarshal.Cast<byte, Bgra32>(resultPixels);
-            gpuPingRgb.CopyTo(destSpan);
 
             long gpuMs = phaseSw.ElapsedMilliseconds;
             phaseSw.Restart();

@@ -1513,8 +1513,14 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
             string ext = FFXIVLooseTextureCompiler.ImageProcessing.UVTransferMap.UseGPUAcceleration ? ".raw" : ".png";
             string prefix = (FFXIVLooseTextureCompiler.ImageProcessing.UVTransferMap.UseGPUAcceleration && FFXIVLooseTextureCompiler.PathOrganization.UniversalTextureSetCreator.UseMemoryCache) ? "memory:\\" : "";
 
-            string baseDir = image.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase) ? "" : (Path.GetDirectoryName(image) ?? "");
-            string cachedPath = prefix + Path.Combine(baseDir, fileHash + $"_from_{sourceUV.ToLower()}_to_{targetUV.ToLower()}" + ext);
+            string cachedPath;
+            if (!string.IsNullOrEmpty(prefix)) {
+                string baseDir = image.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase) ? "" : (Path.GetDirectoryName(image) ?? "");
+                cachedPath = prefix + Path.Combine(baseDir, fileHash + $"_from_{sourceUV.ToLower()}_to_{targetUV.ToLower()}" + ext);
+            } else {
+                // Converted art lives in the dedicated cache location instead of beside the source.
+                cachedPath = LooseTextureCompilerCore.SetCacheStore.Combine(fileHash + $"_from_{sourceUV.ToLower()}_to_{targetUV.ToLower()}" + ext);
+            }
 
             if (!FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(cachedPath) && !TexIO.VirtualFileSystem.ContainsKey(cachedPath)) {
                 string conversionKey = sourceUV.ToLower() + "to" + targetUV.ToLower();

@@ -1275,12 +1275,22 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
         private static readonly Dictionary<(int, int), TransferSurfaces> _transferPool = new Dictionary<(int, int), TransferSurfaces>();
         private static readonly object _poolLock = new object();
 
+        // Set by Shutdown so a background PreWarm task or an in-flight bake cannot resurrect the
+        // device after the plugin disposed it (Vortice wrappers have no finalizers, so a
+        // resurrected device would strand its COM references until process exit).
+        // Rearmed by PreWarm()/Enabled when a live session starts again.
+        private static volatile bool _shutDown;
+
         /// <summary>Releases every static D3D11 resource so a plugin reload does not leak VRAM.</summary>
         public static void Shutdown() {
             lock (_lock) {
+                _shutDown = true;
                 ClearPools();
-                foreach (VramTexture map in _uvMapCache.Values) map?.Dispose();
-                _uvMapCache.Clear();
+                lock (_uvMapLock) {
+                    foreach (VramTexture map in _uvMapCache.Values) map?.Dispose();
+                    _uvMapCache.Clear();
+                    _uvMapPinned.Clear();
+                }
                 _layerCache?.Dispose();
                 _layerCache = null;
                 _context?.Dispose();
@@ -1306,16 +1316,26 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
             }
         }
 
+        private static bool _enabled;
         /// <summary>When true, ImageManipulation.LayerImages tries the D3D11 path first and falls back to legacy on any failure.</summary>
-        public static bool Enabled { get; set; } = false;
+        public static bool Enabled {
+            get => _enabled;
+            set {
+                _enabled = value;
+                // Enabling marks a live session (plugin init or user toggle), so re-arm
+                // initialization in case a previous shutdown disarmed the backend.
+                if (value) _shutDown = false;
+            }
+        }
 
         /// <summary>The layer VRAM cache that keeps decoded textures resident across merges.</summary>
         public static VramTextureCache LayerCache => _layerCache;
 
         public static bool EnsureInitialized() {
+            if (_shutDown) return false;
             if (_context != null && _context.Available) return true;
             lock (_lock) {
-                if (_context != null && _context.Available) return true;
+                if (_shutDown) return false;
                 _layerCache?.Dispose();
                 _layerCache = null;
                 _context?.Dispose();
@@ -1328,6 +1348,8 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
 
         /// <summary>Initializes the device and compiles shaders on a background thread so the first compile does not pay for it.</summary>
         public static void PreWarm() {
+            // A fresh plugin instance is starting; re-arm initialization after any previous shutdown.
+            _shutDown = false;
             System.Threading.Tasks.Task.Run(() => {
                 try {
                     if (!EnsureInitialized()) return;
@@ -1377,7 +1399,14 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
 
             MergeSurfaces surfaces = null;
             string pinnedKey = null;
+            // A layer texture created outside the VRAM cache (memory:\ paths have no cache key)
+            // is owned by this merge and must be released once the dispatch that binds it completes.
+            VramTexture ownedTopTex = null;
             var mergeSw = System.Diagnostics.Stopwatch.StartNew();
+            long decodeMs = 0;
+            long uploadMs = 0;
+            long dispatchMs = 0;
+            var phaseSw = System.Diagnostics.Stopwatch.StartNew();
             try {
                 lock (_poolLock) {
                     var key = (width, height);
@@ -1412,15 +1441,22 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                     if (string.IsNullOrEmpty(path)) continue;
 
                     string cacheKey = BuildLayerCacheKey(path);
-                    VramTexture topTex = cacheKey != null && _layerCache != null ? _layerCache.Peek(cacheKey) : null;
                     byte[] pix = null;
                     int layerWidth = 0;
                     int layerHeight = 0;
-                    if (topTex != null) {
-                        layerWidth = topTex.Width;
-                        layerHeight = topTex.Height;
+                    VramTexture topTex = null;
+                    if (cacheKey != null && _layerCache != null) {
+                        // Pin before peeking so a concurrent eviction cannot dispose the texture between the peek and the dispatch that binds it.
+                        _layerCache.Pin(cacheKey);
+                        pinnedKey = cacheKey;
+                        topTex = _layerCache.Peek(cacheKey);
+                        if (topTex != null) {
+                            layerWidth = topTex.Width;
+                            layerHeight = topTex.Height;
+                        }
                     }
                     if (topTex == null) {
+                        phaseSw.Restart();
                         if (cacheKey != null && DecodeCache.Enabled) {
                             var (cachedWidth, cachedHeight, cachedPixels) = DecodeCache.GetOrDecode(path, () => ComputeSharpLayering.DecodeFileBytes(path));
                             pix = cachedPixels;
@@ -1429,20 +1465,35 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                         }
                         if (pix == null || layerWidth <= 0 || layerHeight <= 0) {
                             using (Bitmap bmp = TexIO.ResolveBitmap(path)) {
-                                if (bmp == null) continue;
+                                if (bmp == null) {
+                                    // Release the pin taken above before skipping this layer.
+                                    phaseSw.Stop();
+                                    decodeMs += phaseSw.ElapsedMilliseconds;
+                                    if (pinnedKey != null) {
+                                        _layerCache?.Unpin(pinnedKey);
+                                        pinnedKey = null;
+                                    }
+                                    continue;
+                                }
                                 pix = ToBgra(bmp);
                                 layerWidth = bmp.Width;
                                 layerHeight = bmp.Height;
                             }
                         }
+                        phaseSw.Stop();
+                        decodeMs += phaseSw.ElapsedMilliseconds;
+                        phaseSw.Restart();
                         if (cacheKey != null && _layerCache != null) {
-                            _layerCache.Pin(cacheKey);
-                            pinnedKey = cacheKey;
+                            // The pin taken before the peek still protects the entry through the upload.
                             topTex = _layerCache.GetOrUpload(cacheKey, pix, layerWidth, layerHeight);
                         } else {
+                            // No cache key (memory:\ layers, missing files): this texture is owned by the merge, not the cache.
                             var (tex, srv, uav) = _context.CreateVramResources(pix, layerWidth, layerHeight);
-                            topTex = new VramTexture(path, tex, srv, uav, layerWidth, layerHeight);
+                            ownedTopTex = new VramTexture(path, tex, srv, uav, layerWidth, layerHeight);
+                            topTex = ownedTopTex;
                         }
+                        phaseSw.Stop();
+                        uploadMs += phaseSw.ElapsedMilliseconds;
                     }
 
                     // The previous dispatch runs on the GPU while this iteration decodes the next layer.
@@ -1450,11 +1501,18 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                     int blend = blendModes != null && i < blendModes.Count ? blendModes[i] : 0;
                     VramTexture bottomTex = bottomIsPing ? ping : pong;
                     VramTexture outputTex = bottomIsPing ? pong : ping;
+                    phaseSw.Restart();
                     lock (_gpuLock) {
                         _context.DispatchMerge(bottomTex, topTex, outputTex, layerWidth, layerHeight, tint, blend);
                     }
+                    phaseSw.Stop();
+                    dispatchMs += phaseSw.ElapsedMilliseconds;
+                    // The merge-owned texture has served its dispatch; release it so repeated merges of
+                    // memory:\ layers do not accumulate VRAM.
+                    ownedTopTex?.Dispose();
+                    ownedTopTex = null;
                     if (pinnedKey != null) {
-                        _layerCache.Unpin(pinnedKey);
+                        _layerCache?.Unpin(pinnedKey);
                         pinnedKey = null;
                     }
                     result = outputTex;
@@ -1463,13 +1521,18 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
 
                 if (result == null) return null;
                 byte[] finalBytes;
+                phaseSw.Restart();
                 lock (_gpuLock) {
                     finalBytes = _context.Readback(result);
                 }
+                phaseSw.Stop();
+                long readbackMs = phaseSw.ElapsedMilliseconds;
                 mergeSw.Stop();
-                PerfLog.Line($"d3d11 merge {width}x{height} paths={paths.Count} {mergeSw.ElapsedMilliseconds}ms layerHits={_layerCache?.HitCount ?? 0} layerMisses={_layerCache?.MissCount ?? 0}");
+                PerfLog.Line($"d3d11 merge {width}x{height} paths={paths.Count} {mergeSw.ElapsedMilliseconds}ms decode={decodeMs}ms upload={uploadMs}ms dispatch={dispatchMs}ms readback={readbackMs}ms layerHits={_layerCache?.HitCount ?? 0} layerMisses={_layerCache?.MissCount ?? 0}");
                 return BgraToBitmap(finalBytes, width, height);
             } finally {
+                // Covers exceptions raised between texture creation and the post-dispatch release.
+                ownedTopTex?.Dispose();
                 if (surfaces != null) {
                     lock (_poolLock) {
                         if (surfaces.Pooled) {
@@ -1714,20 +1777,66 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
             }
         }
 
-        private static readonly ConcurrentDictionary<string, VramTexture> _uvMapCache = new ConcurrentDictionary<string, VramTexture>();
+        // Bounded LRU cache for 16-bit UV transfer maps. Maps are R16G16B16A16 (8 bytes/px) while
+        // VramTexture.Bytes reports 4 bytes/px, so eviction accounting doubles Bytes. Without a
+        // ceiling every distinct map path seen in a session pins VRAM until plugin unload.
+        private const long UvMapCacheMaxBytes = 512L * 1024 * 1024;
+        private static readonly object _uvMapLock = new object();
+        private static readonly Dictionary<string, VramTexture> _uvMapCache = new Dictionary<string, VramTexture>();
+        private static readonly HashSet<string> _uvMapPinned = new HashSet<string>();
+
+        private static void PinUvMap(string path) {
+            lock (_uvMapLock) _uvMapPinned.Add(path);
+        }
+
+        private static void UnpinUvMap(string path) {
+            lock (_uvMapLock) _uvMapPinned.Remove(path);
+        }
+
+        /// <summary>Evicts least-recently-used, unpinned maps until the cache fits its byte ceiling. Caller holds _uvMapLock.</summary>
+        private static void EvictUvMapsLocked() {
+            long total = 0;
+            foreach (VramTexture map in _uvMapCache.Values) total += map.Bytes * 2;
+            if (total <= UvMapCacheMaxBytes) return;
+            var ordered = new List<KeyValuePair<string, VramTexture>>(_uvMapCache);
+            ordered.Sort((a, b) => a.Value.LastAccessTicks.CompareTo(b.Value.LastAccessTicks));
+            foreach (var kvp in ordered) {
+                if (total <= UvMapCacheMaxBytes) break;
+                if (_uvMapPinned.Contains(kvp.Key)) continue;
+                if (_uvMapCache.Remove(kvp.Key)) {
+                    total -= kvp.Value.Bytes * 2;
+                    kvp.Value.Dispose();
+                }
+            }
+        }
 
         private static VramTexture GetUvMap(string transferMapPath) {
-            if (_uvMapCache.TryGetValue(transferMapPath, out VramTexture cached)) return cached;
+            lock (_uvMapLock) {
+                if (_uvMapCache.TryGetValue(transferMapPath, out VramTexture cached)) {
+                    cached.LastAccessTicks = DateTime.UtcNow.Ticks;
+                    return cached;
+                }
+            }
+            VramTexture created;
             using (var mapImage = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgba64>(transferMapPath)) {
                 int w = mapImage.Width;
                 int h = mapImage.Height;
                 byte[] pixels = new byte[w * h * 8];
                 mapImage.CopyPixelDataTo(pixels);
                 var (tex, srv) = _context.CreateMapResources(pixels, w, h);
-                VramTexture created = new VramTexture(transferMapPath, tex, srv, null, w, h);
-                VramTexture stored = _uvMapCache.GetOrAdd(transferMapPath, created);
-                if (!ReferenceEquals(stored, created)) created.Dispose();
-                return stored;
+                created = new VramTexture(transferMapPath, tex, srv, null, w, h);
+            }
+            lock (_uvMapLock) {
+                if (_uvMapCache.TryGetValue(transferMapPath, out VramTexture existing)) {
+                    // Another thread loaded the same map first; keep theirs and drop ours.
+                    existing.LastAccessTicks = DateTime.UtcNow.Ticks;
+                    created.Dispose();
+                    return existing;
+                }
+                _uvMapCache[transferMapPath] = created;
+                created.LastAccessTicks = DateTime.UtcNow.Ticks;
+                EvictUvMapsLocked();
+                return created;
             }
         }
 
@@ -1807,9 +1916,15 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
             int w = sourceTexture.Width;
             int h = sourceTexture.Height;
             if (w <= 0 || h <= 0 || string.IsNullOrEmpty(transferMapPath)) return null;
-            VramTexture map = GetUvMap(transferMapPath);
-            byte[] result = TransferCore(ToBgra(sourceTexture), w, h, map, useBilinear);
-            return BgraToBitmap(result, map.Width, map.Height);
+            // Pin so a concurrent GetUvMap eviction cannot dispose the map while TransferCore dispatches with it.
+            PinUvMap(transferMapPath);
+            try {
+                VramTexture map = GetUvMap(transferMapPath);
+                byte[] result = TransferCore(ToBgra(sourceTexture), w, h, map, useBilinear);
+                return BgraToBitmap(result, map.Width, map.Height);
+            } finally {
+                UnpinUvMap(transferMapPath);
+            }
         }
 
         /// <summary>Runs the bitmap-free file transfer mirroring the ComputeSharp TransferFile host logic.</summary>
@@ -1851,13 +1966,21 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
 
             loadSw.Stop();
             var mapSw = System.Diagnostics.Stopwatch.StartNew();
-            VramTexture map = GetUvMap(transferMapPath);
-            mapSw.Stop();
-            int destWidth = map.Width;
-            int destHeight = map.Height;
             var coreSw = System.Diagnostics.Stopwatch.StartNew();
-            byte[] resultPixels = TransferCore(srcPixels, srcWidth, srcHeight, map, useBilinear);
-            coreSw.Stop();
+            // Pin so a concurrent GetUvMap eviction cannot dispose the map while TransferCore dispatches with it.
+            PinUvMap(transferMapPath);
+            int destWidth, destHeight;
+            byte[] resultPixels;
+            try {
+                VramTexture map = GetUvMap(transferMapPath);
+                mapSw.Stop();
+                destWidth = map.Width;
+                destHeight = map.Height;
+                resultPixels = TransferCore(srcPixels, srcWidth, srcHeight, map, useBilinear);
+                coreSw.Stop();
+            } finally {
+                UnpinUvMap(transferMapPath);
+            }
             var saveSw = System.Diagnostics.Stopwatch.StartNew();
 
             if (outputPath.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase)) {

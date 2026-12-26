@@ -851,6 +851,9 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         
         private static System.Collections.Concurrent.ConcurrentDictionary<string, (ReadOnlyTexture2D<Bgra32, float4> Texture, int Width, int Height)> _vramCache = new();
         private static System.Collections.Concurrent.ConcurrentDictionary<string, (byte[] Pixels, int Width, int Height)> _cpuPixelCache = new();
+        private static long _cpuPixelBytes;
+        private static long _cpuPixelBudget;
+        private static readonly object _cpuPixelBudgetLock = new object();
         private static System.Collections.Concurrent.ConcurrentDictionary<string, System.IO.FileSystemWatcher> _watchers = new();
         private static System.Collections.Concurrent.ConcurrentDictionary<string, byte> _invalidatedPaths = new();
         private static System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> _lastAccess = new();
@@ -871,6 +874,38 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
 
         /// <summary>Session-frozen cache entry limit shared with the export bitmap caches.</summary>
         public static int CacheEntryLimit => MAX_CACHE_SIZE;
+
+        /// <summary>Pixel bytes currently held by the CPU pixel cache.</summary>
+        public static long CpuPixelBytes => Interlocked.Read(ref _cpuPixelBytes);
+
+        /// <summary>Session-frozen byte budget for the CPU pixel cache, derived from free RAM.</summary>
+        public static long CpuPixelBudget => EnsureCpuPixelBudget();
+
+        private static long EnsureCpuPixelBudget() {
+            if (Interlocked.Read(ref _cpuPixelBudget) == 0) {
+                lock (_cpuPixelBudgetLock) {
+                    if (Interlocked.Read(ref _cpuPixelBudget) == 0)
+                        Interlocked.Exchange(ref _cpuPixelBudget, ComputeCpuPixelBudget());
+                }
+            }
+            return Interlocked.Read(ref _cpuPixelBudget);
+        }
+
+        // A quarter of free RAM clamped like the other tiers so the pixel cache fits the working set without crowding the game.
+        private static long ComputeCpuPixelBudget() {
+            ulong available = FFXIVLooseTextureCompiler.Export.MemoryHelper.GetAvailablePhysicalMemoryBytes();
+            if (available == 0) available = FFXIVLooseTextureCompiler.Export.MemoryHelper.GetTotalPhysicalMemoryBytes();
+            if (available == 0) return 512L * 1024 * 1024;
+            long quarter = (long)(available / 4);
+            return Math.Clamp(quarter, 512L * 1024 * 1024, 2L * 1024 * 1024 * 1024);
+        }
+
+        private static void PutCpuPixels(string path, byte[] pixels, int width, int height) {
+            if (_cpuPixelCache.TryGetValue(path, out var old))
+                Interlocked.Add(ref _cpuPixelBytes, -(old.Pixels?.LongLength ?? 0));
+            _cpuPixelCache[path] = (pixels, width, height);
+            Interlocked.Add(ref _cpuPixelBytes, pixels?.LongLength ?? 0);
+        }
 
         private static readonly object _gpuLock = new object();
 
@@ -902,15 +937,21 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                             entry.Texture.Dispose();
                         }
                     }
-                    _cpuPixelCache.TryRemove(path, out _);
+                    if (_cpuPixelCache.TryRemove(path, out var pairedPixels))
+                        Interlocked.Add(ref _cpuPixelBytes, -(pairedPixels.Pixels?.LongLength ?? 0));
                     _lastAccess.TryRemove(path, out _);
                 }
             }
-            if (_cpuPixelCache.Count > MAX_CACHE_SIZE) {
-                var oldest = System.Linq.Enumerable.ToList(System.Linq.Enumerable.Select(System.Linq.Enumerable.Take(System.Linq.Enumerable.OrderBy(_lastAccess, EvictionRank).ThenBy(kvp => kvp.Value), _cpuPixelCache.Count - MAX_CACHE_SIZE), kvp => kvp.Key));
-                foreach (var path in oldest) {
-                    _cpuPixelCache.TryRemove(path, out _);
-                    _lastAccess.TryRemove(path, out _);
+            // The pixel cache trims by byte budget in LRU order instead of a fixed entry count.
+            if (Interlocked.Read(ref _cpuPixelBytes) > EnsureCpuPixelBudget()) {
+                foreach (var kvp in System.Linq.Enumerable.OrderBy(_lastAccess, EvictionRank).ThenBy(k => k.Value)) {
+                    if (Interlocked.Read(ref _cpuPixelBytes) <= EnsureCpuPixelBudget()) break;
+                    if (_cpuPixelCache.TryGetValue(kvp.Key, out var entry)) {
+                        if (_cpuPixelCache.TryRemove(kvp.Key, out _)) {
+                            Interlocked.Add(ref _cpuPixelBytes, -(entry.Pixels?.LongLength ?? 0));
+                            _lastAccess.TryRemove(kvp.Key, out _);
+                        }
+                    }
                 }
             }
         }
@@ -937,7 +978,8 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                 }
                 wasCached = true;
             }
-            if (_cpuPixelCache.TryRemove(fullPath, out _)) {
+            if (_cpuPixelCache.TryRemove(fullPath, out var removedPixels)) {
+                Interlocked.Add(ref _cpuPixelBytes, -(removedPixels.Pixels?.LongLength ?? 0));
                 wasCached = true;
             }
             if (wasCached) {
@@ -951,6 +993,9 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
         private static void WatchDirectory(string filePath) {
             var dir = System.IO.Path.GetDirectoryName(filePath);
             if (string.IsNullOrEmpty(dir) || _watchers.ContainsKey(dir))
+                return;
+            // The cache store is content addressed so watching it would only churn on self writes.
+            if (string.Equals(dir, LooseTextureCompilerCore.SetCacheStore.CacheDirectory, System.StringComparison.OrdinalIgnoreCase))
                 return;
 
             try {
@@ -975,6 +1020,9 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                 }
                 _vramCache.Clear();
                 _cpuPixelCache.Clear();
+                Interlocked.Exchange(ref _cpuPixelBytes, 0);
+                // Next session resamples the pixel budget against current free RAM.
+                Interlocked.Exchange(ref _cpuPixelBudget, 0);
                 _invalidatedPaths.Clear();
                 foreach (var kvp in _watchers) {
                     kvp.Value.Dispose();
@@ -1066,7 +1114,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
                         result.Width = file.Width;
                         result.Height = file.Height;
                         if (FFXIVLooseTextureCompiler.PathOrganization.UniversalTextureSetCreator.UseMemoryCache) {
-                            _cpuPixelCache[path] = (result.Pixels, result.Width, result.Height);
+                            PutCpuPixels(path, result.Pixels, result.Width, result.Height);
                             _lastAccess[path] = DateTime.UtcNow;
                         }
                         return result;
@@ -1085,7 +1133,7 @@ namespace FFXIVLooseTextureCompiler.ImageProcessing {
 
             // Store in CPU pixel cache for fast buffer packing on future calls
             if (result.Pixels != null && FFXIVLooseTextureCompiler.PathOrganization.UniversalTextureSetCreator.UseMemoryCache) {
-                _cpuPixelCache[path] = (result.Pixels, result.Width, result.Height);
+                PutCpuPixels(path, result.Pixels, result.Width, result.Height);
                 _lastAccess[path] = DateTime.UtcNow;
                 if (result.IsPhysicalFile) WatchDirectory(path);
             }

@@ -207,8 +207,6 @@ namespace FFXIVLooseTextureCompiler.PathOrganization {
         public Dictionary<string, ulong> Hashes { get => _hashes; set => _hashes = value; }
         public bool NotAPlayableItem { get => _notAPlayableItem; set => _notAPlayableItem = value; }
 
-        private int _cleanupVersion = 0;
-
         public override string ToString() {
             return _textureSetName + (GroupName != _textureSetName ? " | " + GroupLocalization + $"({_groupName})" : "");
         }
@@ -257,35 +255,12 @@ namespace FFXIVLooseTextureCompiler.PathOrganization {
         {
             string extension = FFXIVLooseTextureCompiler.ImageProcessing.UVTransferMap.UseGPUAcceleration ? ".raw" : ".png";
             string prefix = (FFXIVLooseTextureCompiler.ImageProcessing.UVTransferMap.UseGPUAcceleration && PathOrganization.UniversalTextureSetCreator.UseMemoryCache) ? "memory:\\" : "";
-            string baseDir = path.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase) ? "" : (Path.GetDirectoryName(path) ?? "");
-            return prefix + Path.Combine(baseDir, LtcUtility.CreateIdentifier(path, overlays) + "_temp" + extension);
-        }
-        public void CancelCleanup() {
-            _cleanupVersion++;
-        }
-        public void CleanTempFiles() {
-            _cleanupVersion++;
-            int currentVersion = _cleanupVersion;
-            Task.Run(() => {
-                Thread.Sleep(20000);
-                if (_cleanupVersion != currentVersion) return;
-                try {
-                    if (FinalBase.Contains("_temp") && FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(FinalBase)) {
-                        File.Delete(FinalBase);
-                    }
-                    if (FinalNormal.Contains("_temp") && FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(FinalNormal)) {
-                        File.Delete(FinalNormal);
-                    }
-                    if (FinalMask.Contains("_temp") && FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(FinalMask)) {
-                        File.Delete(FinalMask);
-                    }
-                    if (FinalGlow.Contains("_temp") && FFXIVLooseTextureCompiler.ImageProcessing.TexIO.Exists(FinalGlow)) {
-                        File.Delete(FinalGlow);
-                    }
-                } catch {
-
-                }
-            });
+            if (!string.IsNullOrEmpty(prefix)) {
+                string baseDir = path.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase) ? "" : (Path.GetDirectoryName(path) ?? "");
+                return prefix + Path.Combine(baseDir, LtcUtility.CreateIdentifier(path, overlays) + "_temp" + extension);
+            }
+            // Derived sets live in the dedicated cache location keyed by content identity.
+            return SetCacheStore.Combine(LtcUtility.CreateIdentifier(path, overlays) + "_set" + extension);
         }
     }
 }

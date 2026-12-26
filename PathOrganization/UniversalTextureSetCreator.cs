@@ -253,14 +253,33 @@ namespace FFXIVLooseTextureCompiler.PathOrganization
                 string extension = FFXIVLooseTextureCompiler.ImageProcessing.UVTransferMap.UseGPUAcceleration && UseMemoryCache ? ".raw" : ".png";
                 string memPrefix = (FFXIVLooseTextureCompiler.ImageProcessing.UVTransferMap.UseGPUAcceleration && UseMemoryCache) ? "memory:\\" : "";
 
-                destinationTextureSet.Base = (!string.IsNullOrWhiteSpace(baseTextureSet.FinalBase) && !baseTextureSet.FinalBase.Contains(memPrefix) ? memPrefix : "") + ImageManipulation.ReplaceExtension(
-                    ImageManipulation.AddSuffix(baseTextureSet.FinalBase, $"_{prefix}_d_baseTexBaked"), extension);
-                destinationTextureSet.Normal = (!string.IsNullOrWhiteSpace(baseTextureSet.FinalNormal) && !baseTextureSet.FinalNormal.Contains(memPrefix) ? memPrefix : "") + ImageManipulation.ReplaceExtension(
-                    ImageManipulation.AddSuffix(baseTextureSet.FinalNormal, $"_{prefix}_n_baseTexBaked"), extension);
-                destinationTextureSet.Mask = (!string.IsNullOrWhiteSpace(baseTextureSet.FinalMask) && !baseTextureSet.FinalMask.Contains(memPrefix) ? memPrefix : "") + ImageManipulation.ReplaceExtension(
-                    ImageManipulation.AddSuffix(baseTextureSet.FinalMask, $"_{prefix}_m_baseTexBaked"), extension);
-                destinationTextureSet.Glow = (!string.IsNullOrWhiteSpace(baseTextureSet.FinalGlow) && !baseTextureSet.FinalGlow.Contains(memPrefix) ? memPrefix : "") + ImageManipulation.ReplaceExtension(
-                    ImageManipulation.AddSuffix(baseTextureSet.Glow, $"_{prefix}_g_baseTexBaked"), extension);
+                string BakedCachePath(string sourceFinal, string setName, string slot, string ext) {
+                    if (string.IsNullOrWhiteSpace(sourceFinal)) {
+                        return ImageManipulation.ReplaceExtension(ImageManipulation.AddSuffix(sourceFinal, $"_{setName}{slot}_baseTexBaked"), ext);
+                    }
+                    string stem = LtcUtility.CreateIdentifier(sourceFinal, new List<string>());
+                    return SetCacheStore.Combine(stem + $"_{setName}{slot}_baseTexBaked" + ext);
+                }
+
+                if (string.IsNullOrEmpty(memPrefix))
+                {
+                    // Baked child sets live in the dedicated cache location keyed by source identity.
+                    destinationTextureSet.Base = BakedCachePath(baseTextureSet.FinalBase, prefix, "_d", extension);
+                    destinationTextureSet.Normal = BakedCachePath(baseTextureSet.FinalNormal, prefix, "_n", extension);
+                    destinationTextureSet.Mask = BakedCachePath(baseTextureSet.FinalMask, prefix, "_m", extension);
+                    destinationTextureSet.Glow = BakedCachePath(baseTextureSet.Glow, prefix, "_g", extension);
+                }
+                else
+                {
+                    destinationTextureSet.Base = (!string.IsNullOrWhiteSpace(baseTextureSet.FinalBase) && !baseTextureSet.FinalBase.Contains(memPrefix) ? memPrefix : "") + ImageManipulation.ReplaceExtension(
+                        ImageManipulation.AddSuffix(baseTextureSet.FinalBase, $"_{prefix}_d_baseTexBaked"), extension);
+                    destinationTextureSet.Normal = (!string.IsNullOrWhiteSpace(baseTextureSet.FinalNormal) && !baseTextureSet.FinalNormal.Contains(memPrefix) ? memPrefix : "") + ImageManipulation.ReplaceExtension(
+                        ImageManipulation.AddSuffix(baseTextureSet.FinalNormal, $"_{prefix}_n_baseTexBaked"), extension);
+                    destinationTextureSet.Mask = (!string.IsNullOrWhiteSpace(baseTextureSet.FinalMask) && !baseTextureSet.FinalMask.Contains(memPrefix) ? memPrefix : "") + ImageManipulation.ReplaceExtension(
+                        ImageManipulation.AddSuffix(baseTextureSet.FinalMask, $"_{prefix}_m_baseTexBaked"), extension);
+                    destinationTextureSet.Glow = (!string.IsNullOrWhiteSpace(baseTextureSet.FinalGlow) && !baseTextureSet.FinalGlow.Contains(memPrefix) ? memPrefix : "") + ImageManipulation.ReplaceExtension(
+                        ImageManipulation.AddSuffix(baseTextureSet.Glow, $"_{prefix}_g_baseTexBaked"), extension);
+                }
                 //destinationTextureSet.NormalMask = (!baseTextureSet.NormalMask.Contains(memPrefix) ? memPrefix : "") + ImageManipulation.ReplaceExtension(
                 //    ImageManipulation.AddSuffix(baseTextureSet.NormalMask, $"_{prefix}_nm_baseTexBaked"), extension);
                 destinationTextureSet.IgnoreNormalGeneration = baseTextureSet.IgnoreNormalGeneration;

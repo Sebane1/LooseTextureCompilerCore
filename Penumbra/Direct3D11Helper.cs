@@ -20,7 +20,7 @@ public static class Direct3D11Helper
 
     private static IntPtr _device = IntPtr.Zero;
     private static IntPtr _context = IntPtr.Zero;
-    private static bool _initialized = false;
+    private static volatile bool _initialized = false;
     private static readonly object _lock = new object();
 
     public static IntPtr GetDevice()
@@ -52,6 +52,25 @@ public static class Direct3D11Helper
 
             _initialized = true;
             return _device;
+        }
+    }
+
+    /// <summary>
+    /// Releases the native device and immediate context COM references. These are raw pointers
+    /// with no finalizers, so without this call every plugin unload strands one device for the
+    /// life of the process. Call from plugin dispose; callers must not be mid-compression.
+    /// </summary>
+    public static void Release() {
+        lock (_lock) {
+            _initialized = false;
+            if (_context != IntPtr.Zero) {
+                Marshal.Release(_context);
+                _context = IntPtr.Zero;
+            }
+            if (_device != IntPtr.Zero) {
+                Marshal.Release(_device);
+                _device = IntPtr.Zero;
+            }
         }
     }
 }
