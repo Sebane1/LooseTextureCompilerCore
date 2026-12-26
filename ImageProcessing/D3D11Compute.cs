@@ -1398,10 +1398,11 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
             if (width <= 0 || height <= 0 || paths == null || paths.Count == 0) return null;
 
             MergeSurfaces surfaces = null;
-            string pinnedKey = null;
             // A layer texture created outside the VRAM cache (memory:\ paths have no cache key)
             // is owned by this merge and must be released once the dispatch that binds it completes.
             VramTexture ownedTopTex = null;
+            var pinnedKeys = new List<string>();
+            int releasesDone = 0;
             var mergeSw = System.Diagnostics.Stopwatch.StartNew();
             long decodeMs = 0;
             long uploadMs = 0;
@@ -1434,57 +1435,92 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                     _context.DispatchClear(ping);
                 }
 
+                // Phase one pins cacheable layers, resolves hits, and collects misses.
+                var cacheKeys = new string[paths.Count];
+                var hitTex = new VramTexture[paths.Count];
+                var missIndexes = new List<int>();
+                for (int i = 0; i < paths.Count; i++) {
+                    string path = paths[i];
+                    if (string.IsNullOrEmpty(path)) continue;
+                    string cacheKey = BuildLayerCacheKey(path);
+                    cacheKeys[i] = cacheKey;
+                    if (cacheKey != null && _layerCache != null) {
+                        // Pinning up front keeps a hit texture and the upload slot resident through the decode window.
+                        _layerCache.Pin(cacheKey);
+                        pinnedKeys.Add(cacheKey);
+                        VramTexture peeked = _layerCache.Peek(cacheKey);
+                        if (peeked != null) hitTex[i] = peeked;
+                        else missIndexes.Add(i);
+                    } else {
+                        missIndexes.Add(i);
+                    }
+                }
+
+                // Phase one continues by decoding the distinct missed layers in parallel.
+                var uniqueMisses = new List<string>();
+                var seenMiss = new HashSet<string>();
+                var missUseCache = new Dictionary<string, bool>();
+                foreach (int mi in missIndexes) {
+                    string p = paths[mi];
+                    missUseCache[p] = cacheKeys[mi] != null && DecodeCache.Enabled;
+                    if (seenMiss.Add(p)) uniqueMisses.Add(p);
+                }
+                var decoded = new ConcurrentDictionary<string, (byte[] Pix, int Width, int Height, bool Skip)>();
+                int decodeParallelism = 1;
+                phaseSw.Restart();
+                if (uniqueMisses.Count == 1) {
+                    decoded[uniqueMisses[0]] = DecodeMergeLayer(uniqueMisses[0], missUseCache[uniqueMisses[0]]);
+                } else if (uniqueMisses.Count > 1) {
+                    Exception firstDecodeError = null;
+                    var errorLock = new object();
+                    int parallelism = Math.Max(1, Math.Min(uniqueMisses.Count, FFXIVLooseTextureCompiler.Export.MemoryHelper.GetMaxSafeThreadsBasedOnRAM()));
+                    decodeParallelism = parallelism;
+                    // The decode cache gates per path so distinct layers decode concurrently.
+                    System.Threading.Tasks.Parallel.ForEach(uniqueMisses,
+                        new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = parallelism },
+                        p => {
+                            try {
+                                decoded[p] = DecodeMergeLayer(p, missUseCache[p]);
+                            } catch (Exception ex) {
+                                lock (errorLock) {
+                                    if (firstDecodeError == null) firstDecodeError = ex;
+                                }
+                            }
+                        });
+                    if (firstDecodeError != null) throw firstDecodeError;
+                }
+                phaseSw.Stop();
+                decodeMs = phaseSw.ElapsedMilliseconds;
+
+                // Phase two uploads and dispatches sequentially so the ping-pong order is unchanged.
                 bool bottomIsPing = true;
                 VramTexture result = null;
                 for (int i = 0; i < paths.Count; i++) {
                     string path = paths[i];
                     if (string.IsNullOrEmpty(path)) continue;
 
-                    string cacheKey = BuildLayerCacheKey(path);
-                    byte[] pix = null;
+                    string cacheKey = cacheKeys[i];
+                    if (cacheKey != null && _layerCache != null) {
+                        // Re-pin per iteration so a duplicate layer stays protected after an earlier unpin.
+                        _layerCache.Pin(cacheKey);
+                    }
+                    VramTexture topTex = hitTex[i];
                     int layerWidth = 0;
                     int layerHeight = 0;
-                    VramTexture topTex = null;
-                    if (cacheKey != null && _layerCache != null) {
-                        // Pin before peeking so a concurrent eviction cannot dispose the texture between the peek and the dispatch that binds it.
-                        _layerCache.Pin(cacheKey);
-                        pinnedKey = cacheKey;
-                        topTex = _layerCache.Peek(cacheKey);
-                        if (topTex != null) {
-                            layerWidth = topTex.Width;
-                            layerHeight = topTex.Height;
-                        }
-                    }
                     if (topTex == null) {
-                        phaseSw.Restart();
-                        if (cacheKey != null && DecodeCache.Enabled) {
-                            var (cachedWidth, cachedHeight, cachedPixels) = DecodeCache.GetOrDecode(path, () => ComputeSharpLayering.DecodeFileBytes(path));
-                            pix = cachedPixels;
-                            layerWidth = cachedWidth;
-                            layerHeight = cachedHeight;
-                        }
-                        if (pix == null || layerWidth <= 0 || layerHeight <= 0) {
-                            using (Bitmap bmp = TexIO.ResolveBitmap(path)) {
-                                if (bmp == null) {
-                                    // Release the pin taken above before skipping this layer.
-                                    phaseSw.Stop();
-                                    decodeMs += phaseSw.ElapsedMilliseconds;
-                                    if (pinnedKey != null) {
-                                        _layerCache?.Unpin(pinnedKey);
-                                        pinnedKey = null;
-                                    }
-                                    continue;
-                                }
-                                pix = ToBgra(bmp);
-                                layerWidth = bmp.Width;
-                                layerHeight = bmp.Height;
+                        var d = decoded[path];
+                        if (d.Skip) {
+                            if (cacheKey != null && _layerCache != null) {
+                                _layerCache.Unpin(cacheKey);
+                                releasesDone++;
                             }
+                            continue;
                         }
-                        phaseSw.Stop();
-                        decodeMs += phaseSw.ElapsedMilliseconds;
+                        byte[] pix = d.Pix;
+                        layerWidth = d.Width;
+                        layerHeight = d.Height;
                         phaseSw.Restart();
                         if (cacheKey != null && _layerCache != null) {
-                            // The pin taken before the peek still protects the entry through the upload.
                             topTex = _layerCache.GetOrUpload(cacheKey, pix, layerWidth, layerHeight);
                         } else {
                             // No cache key (memory:\ layers, missing files): this texture is owned by the merge, not the cache.
@@ -1494,9 +1530,11 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                         }
                         phaseSw.Stop();
                         uploadMs += phaseSw.ElapsedMilliseconds;
+                    } else {
+                        layerWidth = topTex.Width;
+                        layerHeight = topTex.Height;
                     }
 
-                    // The previous dispatch runs on the GPU while this iteration decodes the next layer.
                     Vector4 tint = tints != null && i < tints.Count ? tints[i] : Vector4.One;
                     int blend = blendModes != null && i < blendModes.Count ? blendModes[i] : 0;
                     VramTexture bottomTex = bottomIsPing ? ping : pong;
@@ -1511,9 +1549,9 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                     // memory:\ layers do not accumulate VRAM.
                     ownedTopTex?.Dispose();
                     ownedTopTex = null;
-                    if (pinnedKey != null) {
-                        _layerCache?.Unpin(pinnedKey);
-                        pinnedKey = null;
+                    if (cacheKey != null && _layerCache != null) {
+                        _layerCache.Unpin(cacheKey);
+                        releasesDone++;
                     }
                     result = outputTex;
                     bottomIsPing = !bottomIsPing;
@@ -1528,7 +1566,7 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                 phaseSw.Stop();
                 long readbackMs = phaseSw.ElapsedMilliseconds;
                 mergeSw.Stop();
-                PerfLog.Line($"d3d11 merge {width}x{height} paths={paths.Count} {mergeSw.ElapsedMilliseconds}ms decode={decodeMs}ms upload={uploadMs}ms dispatch={dispatchMs}ms readback={readbackMs}ms layerHits={_layerCache?.HitCount ?? 0} layerMisses={_layerCache?.MissCount ?? 0}");
+                PerfLog.Line($"d3d11 merge {width}x{height} paths={paths.Count} {mergeSw.ElapsedMilliseconds}ms decode={decodeMs}ms({uniqueMisses.Count} tasks par={decodeParallelism}) upload={uploadMs}ms dispatch={dispatchMs}ms readback={readbackMs}ms layerHits={_layerCache?.HitCount ?? 0} layerMisses={_layerCache?.MissCount ?? 0}");
                 return BgraToBitmap(finalBytes, width, height);
             } finally {
                 // Covers exceptions raised between texture creation and the post-dispatch release.
@@ -1543,8 +1581,41 @@ void CUvTransferDilate(uint3 id : SV_DispatchThreadID) {
                         }
                     }
                 }
-                if (pinnedKey != null) _layerCache?.Unpin(pinnedKey);
+                // Release any pins whose dispatch never ran because of an exception.
+                while (releasesDone < pinnedKeys.Count) {
+                    _layerCache?.Unpin(pinnedKeys[releasesDone]);
+                    releasesDone++;
+                }
             }
+        }
+
+        // Decodes one merge layer with the same cache-first then GDI fallback as the sequential path.
+        private static (byte[] Pix, int Width, int Height, bool Skip) DecodeMergeLayer(string path, bool useDecodeCache) {
+            // memory:\ entries already store decoded BGRA so the upload binds them with no bitmap round trip.
+            if (path.StartsWith("memory:\\", StringComparison.OrdinalIgnoreCase)
+                && TexIO.VirtualFileSystem.TryGetValue(path, out TexIO.MemoryFile memFile)
+                && memFile.Width > 0 && memFile.Height > 0
+                && memFile.Data != null && memFile.Data.Length == memFile.Width * memFile.Height * 4) {
+                return (memFile.Data, memFile.Width, memFile.Height, false);
+            }
+            byte[] pix = null;
+            int layerWidth = 0;
+            int layerHeight = 0;
+            if (useDecodeCache) {
+                var (cachedWidth, cachedHeight, cachedPixels) = DecodeCache.GetOrDecode(path, () => ComputeSharpLayering.DecodeFileBytes(path));
+                pix = cachedPixels;
+                layerWidth = cachedWidth;
+                layerHeight = cachedHeight;
+            }
+            if (pix == null || layerWidth <= 0 || layerHeight <= 0) {
+                using (Bitmap bmp = TexIO.ResolveBitmap(path)) {
+                    if (bmp == null) return (null, 0, 0, true);
+                    pix = ToBgra(bmp);
+                    layerWidth = bmp.Width;
+                    layerHeight = bmp.Height;
+                }
+            }
+            return (pix, layerWidth, layerHeight, false);
         }
 
         private static string BuildLayerCacheKey(string path) {

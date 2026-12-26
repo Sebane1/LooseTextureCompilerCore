@@ -215,6 +215,8 @@ namespace LooseTextureCompilerCore.ProjectCreation
             textureProcessor.CleanGeneratedAssets(path);
             List<Group> exportedGroups = textureProcessor.Export(textureSets, new Dictionary<string, int>(), path, generationType, generateNormals, generateMulti, File.Exists(xNormalPath) && finalize, xNormalPath);
             if (!Directory.Exists(path)) Directory.CreateDirectory(path);
+            // Orphaned tex is swept after the export so recent outputs survive for quick toggles.
+            textureProcessor.SweepOrphanedGeneratedAssets(path, textureProcessor.TargetedOutputPaths, System.TimeSpan.FromMinutes(5));
             ProjectHelper.ExportMeta(metaFilePath, name, exportedGroups);
         }
         private static void AddHairPaths(TextureSet textureSet, int gender, int facePart, int faceExtra, int race, int subrace)

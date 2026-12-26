@@ -386,6 +386,52 @@ public sealed class PainterUvBridge : IDisposable
         };
     }
 
+    // Maps an internal texture path to the body family keyword so output naming stays race agnostic.
+    public static string DetectBodyKeywordFromPath(string lowerPath)
+    {
+        if (string.IsNullOrEmpty(lowerPath))
+            return null;
+        if (lowerPath.Contains("bibo") || lowerPath.Contains("b+") || lowerPath.Contains("turali bod") || lowerPath.Contains("lavabod") || lowerPath.Contains("rue") || lowerPath.Contains("yab") || lowerPath.Contains("yet another body") || lowerPath.Contains("lithe"))
+            return "bibo";
+        if (lowerPath.Contains("gen3") || lowerPath.Contains("tfgen3") || lowerPath.Contains("pythia") || lowerPath.Contains("exqb") || System.Text.RegularExpressions.Regex.IsMatch(lowerPath, @"(^|[^a-z])eve([^a-z]|$)") || lowerPath.Contains("gaia") || lowerPath.Contains("riderthicc"))
+            return "gen3";
+        if (lowerPath.Contains("tbse") || lowerPath.Contains("the body se") || lowerPath.Contains("hrbody") || lowerPath.Contains("swole") || lowerPath.Contains("hunk") || lowerPath.Contains("the body"))
+            return "tbse";
+
+        bool isFacePath = lowerPath.Contains("obj/face") || lowerPath.Contains("fac_") || lowerPath.Contains("/face/") || lowerPath.Contains("_face");
+        if (!isFacePath)
+        {
+            if (lowerPath.Contains("_b_d") || lowerPath.Contains("_b_n") || lowerPath.Contains("_b_s") || lowerPath.Contains("_b_m") ||
+                lowerPath.Contains("b_d.tex") || lowerPath.Contains("b_n.tex") || lowerPath.Contains("b_s.tex") || lowerPath.Contains("b_m.tex"))
+            {
+                return "tbse";
+            }
+        }
+        return null;
+    }
+
+    // Full body family routing mirroring UniversalTextureSetCreator so lala bodies get their own naming.
+    public static string DetectFamilyKeywordFromPath(string lowerPath)
+    {
+        if (string.IsNullOrEmpty(lowerPath))
+            return null;
+        if (lowerPath.Contains("skin_otopop") || lowerPath.Contains("otopop") || lowerPath.Contains("v01_c1101b0001_g"))
+            return "otopop";
+        if (lowerPath.Contains("--c1101b0001_"))
+            return "vanilla_lala";
+        if (lowerPath.Contains("v01_c1101b0001_b"))
+            return "asym_lala";
+        if (lowerPath.Contains("relala"))
+            return "relala";
+        string keyword = DetectBodyKeywordFromPath(lowerPath);
+        if (keyword != null)
+            return keyword;
+        bool isFacePath = lowerPath.Contains("obj/face") || lowerPath.Contains("fac_") || lowerPath.Contains("/face/") || lowerPath.Contains("_face");
+        if (!isFacePath && (lowerPath.Contains("_b_base") || lowerPath.Contains("b_base.tex")))
+            return "tbse";
+        return null;
+    }
+
     private void LoadInverseMap(string mapPath) => LoadMapData(mapPath, true);
 
     private void LoadFallbackMap(string mapPath)

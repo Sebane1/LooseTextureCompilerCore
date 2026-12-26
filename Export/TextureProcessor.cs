@@ -32,7 +32,8 @@ namespace FFXIVLooseTextureCompiler
     public class TextureProcessor
     {
         public bool ExportBc7 { get; set; } = false;
-        private static long _generationCounter = 0;
+        private readonly List<string> _targetedOutputPaths = new List<string>();
+        public IReadOnlyList<string> TargetedOutputPaths { get { return _targetedOutputPaths; } }
         private ConcurrentDictionary<string, TextureSet> _redirectionCache;
         private ConcurrentDictionary<string, TextureSet> _mtrlCache;
         private ConcurrentDictionary<string, Bitmap> _normalCache;
@@ -423,7 +424,6 @@ namespace FFXIVLooseTextureCompiler
                 _glowCache = new ConcurrentDictionary<string, Bitmap>();
                 _xnormalCache = new ConcurrentDictionary<string, string>();
                 _redirectionCache = new ConcurrentDictionary<string, TextureSet>();
-                Interlocked.Increment(ref _generationCounter);
                 _mtrlCache = new ConcurrentDictionary<string, TextureSet>();
                 _xnormal = new XNormal();
                 _xnormal.XNormalPathOverride = xNormalPathOverride;
@@ -432,6 +432,7 @@ namespace FFXIVLooseTextureCompiler
                 _generateMulti = generateMulti;
                 _exportCompletion = 0;
                 _exportMax = 0;
+                _targetedOutputPaths.Clear();
                 _exportMax = (textureSetList.Count * 4) + textureSetList.Count;
                 Dictionary<string, string> alreadyCalculatedBases = new Dictionary<string, string>();
                 Dictionary<string, string> alreadyCalculatedNormals = new Dictionary<string, string>();
@@ -782,30 +783,43 @@ namespace FFXIVLooseTextureCompiler
                     bool alreadySetOption = false;
                     foreach (TextureSet textureSet in textureSets)
                     {
-                        string textureSetHash = GetHashFromTextureSet(textureSet);
+                        string textureSetHash = GetHashFromTextureSet(textureSet, choiceOption);
+                        string familySlug = GetFamilySlug(textureSet);
+                        PerfLog.Line($"tex-id {textureSet.TextureSetName} | id={textureSetHash.Substring(0, 8)} fam={familySlug} grp={textureSet.GroupName} | fb={textureSet.FinalBase} fn={textureSet.FinalNormal} fm={textureSet.FinalMask} fg={textureSet.FinalGlow} glow={textureSet.Glow} mat={textureSet.Material} | scale={ExportScale.ToString("R")} choice={choiceOption} gnorm={_generateNormals} gmulti={_generateMulti} bc7={ExportBc7} fastuv={UseFastUVTransfer} skinStr={SkinToneSuppressor.GlobalStrength.ToString("R")} | tints={textureSet.BaseOverlayTints.Count},{textureSet.GlowOverlayTints.Count} uvs=[{string.Join(",", textureSet.BaseOverlayUVs)}] blends=[{string.Join(",", textureSet.BaseOverlayBlendModes)}] skmasks=[{string.Join(",", textureSet.BaseOverlaySkinToneMasks)}] nUVs=[{string.Join(",", textureSet.NormalOverlayUVs)}] mUVs=[{string.Join(",", textureSet.MaskOverlayUVs)}] gUVs=[{string.Join(",", textureSet.GlowOverlayUVs)}] gBlends=[{string.Join(",", textureSet.GlowOverlayBlendModes)}] | bsSkin={textureSet.BaseSkinToneMask.ToString("R")} base={textureSet.Base} buv={textureSet.BaseUV} nmask={textureSet.NormalMask} ncorr={textureSet.NormalCorrection} nap={textureSet.NotAPlayableItem} invA={textureSet.InvertNormalAlpha} invG={textureSet.InvertNormalGeneration} ignG={textureSet.IgnoreNormalGeneration} ignM={textureSet.IgnoreMaskGeneration} | bk={(textureSet.BackupTexturePaths == null ? "null" : (textureSet.BackupTexturePaths.Base ?? "") + "/" + (textureSet.BackupTexturePaths.BaseSecondary ?? "") + "/" + (textureSet.BackupTexturePaths.Normal ?? "") + "/" + (textureSet.BackupTexturePaths.Mask ?? "") + "/" + textureSet.BackupTexturePaths.IsFace + "/" + textureSet.BackupTexturePaths.FillsMissingTextures)} | ip={textureSet.InternalBasePath},{textureSet.InternalNormalPath},{textureSet.InternalMaskPath},{textureSet.InternalMaterialPath}");
                         string baseTextureDiskPath = "";
                         string normalDiskPath = "";
                         string maskDiskPath = "";
                         string materialDiskPath = "";
-                        bool skipTexExport = false;
+                        bool baseSkip = false;
+                        bool normalSkip = false;
+                        bool maskSkip = false;
                         if (_redirectionCache.ContainsKey(textureSetHash))
                         {
-                            baseTextureDiskPath = GetDiskPath(_redirectionCache[textureSetHash].InternalBasePath, modPath, textureSetHash);
-                            normalDiskPath = GetDiskPath(_redirectionCache[textureSetHash].InternalNormalPath, modPath, textureSetHash);
-                            maskDiskPath = GetDiskPath(_redirectionCache[textureSetHash].InternalMaskPath, modPath, textureSetHash);
-                            materialDiskPath = GetDiskPath(_redirectionCache[textureSetHash].InternalMaterialPath,
-                                modPath,
-                             (_redirectionCache[textureSetHash].InternalMaterialPath + textureSetHash + textureSet.InternalBasePath.GetHashCode().ToString() + textureSet.InternalNormalPath.GetHashCode().ToString() + textureSet.InternalMaskPath.GetHashCode().ToString()).GetHashCode().ToString());
-                            skipTexExport = true;
+                            TextureSet cachedSet = _redirectionCache[textureSetHash];
+                            baseTextureDiskPath = GetDiskPath(cachedSet.InternalBasePath, modPath, familySlug, "base", textureSetHash);
+                            normalDiskPath = GetDiskPath(cachedSet.InternalNormalPath, modPath, familySlug, "norm", textureSetHash);
+                            maskDiskPath = GetDiskPath(cachedSet.InternalMaskPath, modPath, familySlug, "mask", textureSetHash);
+                            materialDiskPath = GetDiskPath(cachedSet.InternalMaterialPath, modPath, familySlug, "mtrl", GetMaterialId(cachedSet, textureSetHash));
+                            baseSkip = true;
+                            normalSkip = true;
+                            maskSkip = true;
                         }
                         else
                         {
-                            baseTextureDiskPath = GetDiskPath(textureSet.InternalBasePath, modPath, textureSetHash);
-                            normalDiskPath = GetDiskPath(textureSet.InternalNormalPath, modPath, textureSetHash);
-                            maskDiskPath = GetDiskPath(textureSet.InternalMaskPath, modPath, textureSetHash);
-                            materialDiskPath = GetDiskPath(textureSet.InternalMaterialPath,
-                                modPath, (textureSet.InternalMaterialPath + textureSetHash + textureSet.InternalBasePath.GetHashCode().ToString() + textureSet.InternalNormalPath.GetHashCode().ToString() + textureSet.InternalMaskPath.GetHashCode().ToString()).GetHashCode().ToString());
+                            baseTextureDiskPath = GetDiskPath(textureSet.InternalBasePath, modPath, familySlug, "base", textureSetHash);
+                            normalDiskPath = GetDiskPath(textureSet.InternalNormalPath, modPath, familySlug, "norm", textureSetHash);
+                            maskDiskPath = GetDiskPath(textureSet.InternalMaskPath, modPath, familySlug, "mask", textureSetHash);
+                            materialDiskPath = GetDiskPath(textureSet.InternalMaterialPath, modPath, familySlug, "mtrl", GetMaterialId(textureSet, textureSetHash));
                             _redirectionCache.TryAdd(textureSetHash, textureSet);
+                            // Any output that already matches this identity is reused instead of re-encoded.
+                            baseSkip = File.Exists(baseTextureDiskPath);
+                            normalSkip = File.Exists(normalDiskPath);
+                            maskSkip = File.Exists(maskDiskPath);
+                            if (baseSkip || normalSkip || maskSkip) PerfLog.Line($"tex-skip reuse prior outputs for {textureSet.TextureSetName}");
+                        }
+                        foreach (string targetedPath in new[] { baseTextureDiskPath, normalDiskPath, maskDiskPath, materialDiskPath })
+                        {
+                            if (!string.IsNullOrEmpty(targetedPath)) _targetedOutputPaths.Add(targetedPath);
                         }
                         switch (choiceOption)
                         {
@@ -813,7 +827,7 @@ namespace FFXIVLooseTextureCompiler
                                 if (!string.IsNullOrEmpty(textureSet.FinalBase) && !string.IsNullOrEmpty(textureSet.InternalBasePath))
                                 {
                                     System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                                    bool result = BaseLogic(textureSet, baseTextureDiskPath, skipTexExport);
+                                    bool result = BaseLogic(textureSet, baseTextureDiskPath, baseSkip);
                                     sw.Stop();
                                     benchLog.AppendLine($"  [TextureSet: {textureSet.TextureSetName}] BaseLogic: {sw.ElapsedMilliseconds}ms");
                                     if (result)
@@ -834,7 +848,7 @@ namespace FFXIVLooseTextureCompiler
                                 if (!string.IsNullOrEmpty(textureSet.InternalNormalPath))
                                 {
                                     System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                                    bool result = NormalLogic(textureSet, normalDiskPath, skipTexExport);
+                                    bool result = NormalLogic(textureSet, normalDiskPath, normalSkip);
                                     sw.Stop();
                                     benchLog.AppendLine($"  [TextureSet: {textureSet.TextureSetName}] NormalLogic: {sw.ElapsedMilliseconds}ms");
                                     if (result)
@@ -855,7 +869,7 @@ namespace FFXIVLooseTextureCompiler
                                 if (!string.IsNullOrEmpty(textureSet.InternalMaskPath))
                                 {
                                     System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                                    bool result = MaskLogic(textureSet, maskDiskPath, skipTexExport);
+                                    bool result = MaskLogic(textureSet, maskDiskPath, maskSkip);
                                     sw.Stop();
                                     benchLog.AppendLine($"  [TextureSet: {textureSet.TextureSetName}] MaskLogic: {sw.ElapsedMilliseconds}ms");
                                     if (result)
@@ -877,7 +891,7 @@ namespace FFXIVLooseTextureCompiler
                                     && !string.IsNullOrEmpty(textureSet.InternalMaterialPath))
                                 {
                                     System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                                    bool result = MaterialLogic(textureSet, materialDiskPath, false);
+                                    bool result = MaterialLogic(textureSet, materialDiskPath, File.Exists(materialDiskPath));
                                     sw.Stop();
                                     benchLog.AppendLine($"  [TextureSet: {textureSet.TextureSetName}] MaterialLogic: {sw.ElapsedMilliseconds}ms");
                                     if (result)
@@ -921,7 +935,7 @@ namespace FFXIVLooseTextureCompiler
                                 if (!string.IsNullOrEmpty(textureSet.FinalBase) && !string.IsNullOrEmpty(textureSet.InternalBasePath))
                                 {
                                     System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                                    bool result = BaseLogic(textureSet, baseTextureDiskPath, skipTexExport);
+                                    bool result = BaseLogic(textureSet, baseTextureDiskPath, baseSkip);
                                     sw.Stop();
                                     benchLog.AppendLine($"  [TextureSet: {textureSet.TextureSetName}] BaseLogic: {sw.ElapsedMilliseconds}ms");
                                     if (result)
@@ -946,7 +960,7 @@ namespace FFXIVLooseTextureCompiler
                                 if (!string.IsNullOrEmpty(textureSet.InternalNormalPath))
                                 {
                                     System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                                    bool result = NormalLogic(textureSet, normalDiskPath, skipTexExport);
+                                    bool result = NormalLogic(textureSet, normalDiskPath, normalSkip);
                                     sw.Stop();
                                     benchLog.AppendLine($"  [TextureSet: {textureSet.TextureSetName}] NormalLogic: {sw.ElapsedMilliseconds}ms");
                                     if (result)
@@ -971,7 +985,7 @@ namespace FFXIVLooseTextureCompiler
                                 if (!string.IsNullOrEmpty(textureSet.InternalMaskPath))
                                 {
                                     System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
-                                    bool result = MaskLogic(textureSet, maskDiskPath, skipTexExport);
+                                    bool result = MaskLogic(textureSet, maskDiskPath, maskSkip);
                                     sw.Stop();
                                     benchLog.AppendLine($"  [TextureSet: {textureSet.TextureSetName}] MaskLogic: {sw.ElapsedMilliseconds}ms");
                                     if (result)
@@ -998,7 +1012,7 @@ namespace FFXIVLooseTextureCompiler
                                 {
                                     System.Diagnostics.Stopwatch sw = System.Diagnostics.Stopwatch.StartNew();
                                     Trace.WriteLine($"[Glow Debug] Export: calling MaterialLogic. Material='{textureSet.Material}', Glow='{textureSet.Glow}', InternalMtrlPath='{textureSet.InternalMaterialPath}', materialDiskPath='{materialDiskPath}', BasePath='{BasePath}'");
-                                    bool result = MaterialLogic(textureSet, materialDiskPath, false);
+                                    bool result = MaterialLogic(textureSet, materialDiskPath, File.Exists(materialDiskPath));
                                     sw.Stop();
                                     benchLog.AppendLine($"  [TextureSet: {textureSet.TextureSetName}] MaterialLogic: {sw.ElapsedMilliseconds}ms");
                                     if (result)
@@ -1057,35 +1071,102 @@ namespace FFXIVLooseTextureCompiler
             }
         }
 
-        private string GetDiskPath(string internalPath, string modPath, string id)
+        private string GetDiskPath(string internalPath, string modPath, string familySlug, string role, string id)
         {
-            return !string.IsNullOrEmpty(internalPath) ?
-            Path.Combine(modPath, AppendIdentifier(ImageManipulation.AddSuffix(
-            RedirectToDisk(internalPath), "_" + id))) : "";
+            // Output name carries the family slug, role and content hash but never the race-specific basename.
+            if (string.IsNullOrEmpty(internalPath)) return "";
+            string extension = Path.GetExtension(internalPath);
+            string prefix = string.IsNullOrEmpty(familySlug) ? role : familySlug + "_" + role;
+            return Path.Combine(modPath, @"do_not_edit\textures\" + AppendIdentifier(prefix + "_" + id + extension));
         }
 
-        private string GetHashFromTextureSet(TextureSet textureSet)
+        // Stable identity hash so unchanged sets keep one filename and skip redundant re-encoding.
+        public string GetHashFromTextureSet(TextureSet textureSet, int choiceOption)
         {
-            string backupHash = "";
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            sb.Append(textureSet.FinalBase ?? "").Append('|');
+            sb.Append(textureSet.FinalNormal ?? "").Append('|');
+            sb.Append(textureSet.FinalMask ?? "").Append('|');
+            sb.Append(textureSet.FinalGlow ?? "").Append('|');
+            sb.Append(textureSet.Glow ?? "").Append('|');
+            sb.Append(textureSet.Material ?? "").Append('|');
+            // Group name and internal paths are excluded so race-swapped bodies of one family share a content identity.
+            sb.Append(textureSet.Base ?? "").Append('|');
+            sb.Append(textureSet.BaseUV ?? "").Append('|');
+            sb.Append(textureSet.NormalMask ?? "").Append('|');
+            sb.Append(textureSet.NormalCorrection ?? "").Append('|');
             if (textureSet.BackupTexturePaths != null)
             {
-                if (!textureSet.BackupTexturePaths.IsFace)
-                {
-                    backupHash = (RaceInfo.ReverseRaceLookup(textureSet.InternalBasePath) == 6 ?
-                    textureSet.BackupTexturePaths.BaseSecondary : textureSet.BackupTexturePaths.Base).GetHashCode().ToString();
-                }
-                else
-                {
-                    backupHash = (textureSet.BackupTexturePaths.Base + textureSet.BackupTexturePaths.BaseSecondary).GetHashCode().ToString();
-                }
+                sb.Append(textureSet.BackupTexturePaths.Base ?? "").Append('|');
+                sb.Append(textureSet.BackupTexturePaths.BaseSecondary ?? "").Append('|');
+                sb.Append(textureSet.BackupTexturePaths.Normal ?? "").Append('|');
+                sb.Append(textureSet.BackupTexturePaths.Mask ?? "").Append('|');
+                sb.Append(textureSet.BackupTexturePaths.IsFace).Append('|');
+                sb.Append(textureSet.BackupTexturePaths.FillsMissingTextures).Append('|');
             }
-            return ((textureSet.FinalBase ?? "").GetHashCode().ToString() +
-                (textureSet.GroupName ?? "").GetHashCode().ToString() +
-                (textureSet.FinalNormal ?? "").GetHashCode().ToString() +
-                (textureSet.FinalMask ?? "").GetHashCode().ToString() +
-                (textureSet.Glow ?? "").GetHashCode().ToString() +
-                (textureSet.Material != null ? textureSet.Material.GetHashCode().ToString() : "0") + backupHash +
-                _generationCounter.ToString()).GetHashCode().ToString();
+            else
+            {
+                sb.Append("null|");
+            }
+            sb.Append(textureSet.InvertNormalAlpha).Append('|');
+            sb.Append(textureSet.InvertNormalGeneration).Append('|');
+            sb.Append(textureSet.IgnoreNormalGeneration).Append('|');
+            sb.Append(textureSet.IgnoreMaskGeneration).Append('|');
+            sb.Append(textureSet.NotAPlayableItem).Append('|');
+            sb.Append(textureSet.BaseSkinToneMask.ToString("R")).Append('|');
+            foreach (string uv in textureSet.BaseOverlayUVs) sb.Append(uv ?? "").Append(',');
+            sb.Append('|');
+            foreach (System.Numerics.Vector4 tint in textureSet.BaseOverlayTints) sb.Append(tint.X.ToString("R")).Append(',').Append(tint.Y.ToString("R")).Append(',').Append(tint.Z.ToString("R")).Append(',').Append(tint.W.ToString("R")).Append(';');
+            sb.Append('|');
+            foreach (int blend in textureSet.BaseOverlayBlendModes) sb.Append(blend).Append(',');
+            sb.Append('|');
+            foreach (float mask in textureSet.BaseOverlaySkinToneMasks) sb.Append(mask.ToString("R")).Append(',');
+            sb.Append('|');
+            foreach (string uv in textureSet.NormalOverlayUVs) sb.Append(uv ?? "").Append(',');
+            sb.Append('|');
+            foreach (string uv in textureSet.MaskOverlayUVs) sb.Append(uv ?? "").Append(',');
+            sb.Append('|');
+            foreach (string uv in textureSet.GlowOverlayUVs) sb.Append(uv ?? "").Append(',');
+            sb.Append('|');
+            foreach (System.Numerics.Vector4 tint in textureSet.GlowOverlayTints) sb.Append(tint.X.ToString("R")).Append(',').Append(tint.Y.ToString("R")).Append(',').Append(tint.Z.ToString("R")).Append(',').Append(tint.W.ToString("R")).Append(';');
+            sb.Append('|');
+            foreach (int blend in textureSet.GlowOverlayBlendModes) sb.Append(blend).Append(',');
+            sb.Append('|');
+            sb.Append(ExportScale.ToString("R")).Append('|');
+            sb.Append(_generateNormals).Append('|');
+            sb.Append(_generateMulti).Append('|');
+            sb.Append(ExportBc7).Append('|');
+            sb.Append(UseFastUVTransfer).Append('|');
+            sb.Append(SkinToneSuppressor.GlobalStrength.ToString("R")).Append('|');
+            sb.Append(choiceOption);
+            return LooseTextureCompilerCore.LtcUtility.CreateMD5(sb.ToString());
+        }
+
+        // The family slug classifies the set from its internal paths so output names stay race agnostic.
+        public static string GetFamilySlug(TextureSet textureSet)
+        {
+            string keyword = DetectFamilyKeyword(textureSet?.InternalBasePath)
+                ?? DetectFamilyKeyword(textureSet?.InternalNormalPath)
+                ?? DetectFamilyKeyword(textureSet?.InternalMaskPath)
+                ?? DetectFamilyKeyword(textureSet?.InternalMaterialPath);
+            return keyword ?? "gen2";
+        }
+
+        private static string DetectFamilyKeyword(string internalPath)
+        {
+            if (string.IsNullOrEmpty(internalPath)) return null;
+            return PainterUvBridge.DetectFamilyKeywordFromPath(internalPath.ToLowerInvariant());
+        }
+
+        // The generated .mtrl embeds internal texture paths so material identity stays race specific.
+        public static string GetMaterialId(TextureSet textureSet, string textureSetHash)
+        {
+            return LooseTextureCompilerCore.LtcUtility.CreateMD5(
+                (textureSet.InternalMaterialPath ?? "") + "|" +
+                (textureSet.InternalBasePath ?? "") + "|" +
+                (textureSet.InternalNormalPath ?? "") + "|" +
+                (textureSet.InternalMaskPath ?? "") + "|" +
+                textureSetHash);
         }
 
         public string RedirectToDisk(string path)
@@ -1129,11 +1210,16 @@ namespace FFXIVLooseTextureCompiler
             // Non-playable items: skip all mask processing, straight pass-through.
             if (textureSet.NotAPlayableItem)
             {
-                if (!string.IsNullOrEmpty(textureSet.FinalMask) && !skipTexExport)
+                bool minionMask = !string.IsNullOrEmpty(textureSet.FinalMask);
+                if (minionMask && !skipTexExport)
                 {
                     Task.Run(() => ExportTex(textureSet.FinalMask, maskDiskPath, ExportType.DontManipulate));
                 }
-                return !string.IsNullOrEmpty(textureSet.FinalMask);
+                if (skipTexExport && minionMask)
+                {
+                    OnProgressChange?.Invoke(this, EventArgs.Empty);
+                }
+                return minionMask;
             }
             if (!string.IsNullOrEmpty(textureSet.FinalMask) && !string.IsNullOrEmpty(textureSet.InternalMaskPath))
             {
@@ -1270,8 +1356,9 @@ namespace FFXIVLooseTextureCompiler
                     {
                         OnProgressChange?.Invoke(this, EventArgs.Empty);
                     }
-                    outputGenerated = true;
                 }
+                // A reused material still counts as generated so the option registers and the event fires.
+                outputGenerated = true;
             }
             if (skipMaterialExport && outputGenerated)
             {
@@ -1326,11 +1413,16 @@ namespace FFXIVLooseTextureCompiler
             // Just convert the normal PNG straight to .tex with no processing.
             if (textureSet.NotAPlayableItem)
             {
-                if (!string.IsNullOrEmpty(textureSet.FinalNormal) && !skipTexExport)
+                bool minionNormal = !string.IsNullOrEmpty(textureSet.FinalNormal);
+                if (minionNormal && !skipTexExport)
                 {
                     Task.Run(() => ExportTex(textureSet.FinalNormal, normalDiskPath, ExportType.DontManipulate));
                 }
-                return !string.IsNullOrEmpty(textureSet.FinalNormal);
+                if (skipTexExport && minionNormal)
+                {
+                    OnProgressChange?.Invoke(this, EventArgs.Empty);
+                }
+                return minionNormal;
             }
             var skinToneSw = System.Diagnostics.Stopwatch.StartNew();
             List<SkinToneSuppressionLayer> skinToneSuppression = BuildSkinToneSuppression(textureSet);
@@ -1439,11 +1531,16 @@ namespace FFXIVLooseTextureCompiler
             // The base is already pre-composited — just convert straight to .tex.
             if (textureSet.NotAPlayableItem)
             {
-                if (!string.IsNullOrEmpty(textureSet.FinalBase) && !skipTexExport)
+                bool minionBase = !string.IsNullOrEmpty(textureSet.FinalBase);
+                if (minionBase && !skipTexExport)
                 {
                     Task.Run(() => ExportTex(textureSet.FinalBase, baseTextureDiskPath, ExportType.DontManipulate));
                 }
-                return !string.IsNullOrEmpty(textureSet.FinalBase);
+                if (skipTexExport && minionBase)
+                {
+                    OnProgressChange?.Invoke(this, EventArgs.Empty);
+                }
+                return minionBase;
             }
             string underlay = "";
             if (textureSet.BackupTexturePaths != null && !textureSet.NotAPlayableItem)
@@ -1476,12 +1573,9 @@ namespace FFXIVLooseTextureCompiler
         public void CleanGeneratedAssets(string path)
         {
             if (!Directory.Exists(path)) return;
+            // Only generated group json is removed up front because tex files are swept at the end of the export.
             foreach (string file in Directory.EnumerateFiles(path))
             {
-                if (file.Contains("_generated"))
-                {
-                    File.Delete(file);
-                }
                 if (file.EndsWith(".json"))
                 {
                     bool isGenerated = false;
@@ -1510,6 +1604,29 @@ namespace FFXIVLooseTextureCompiler
             foreach (string directory in Directory.EnumerateDirectories(path))
             {
                 CleanGeneratedAssets(directory);
+            }
+        }
+
+        // Deletes generated files the export no longer references while keeping recent ones for quick toggles.
+        public void SweepOrphanedGeneratedAssets(string path, IReadOnlyList<string> keepPaths, TimeSpan graceWindow)
+        {
+            if (!Directory.Exists(path)) return;
+            var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string kept in keepPaths)
+            {
+                if (!string.IsNullOrEmpty(kept)) keep.Add(Path.GetFullPath(kept));
+            }
+            DateTime graceCutoff = DateTime.UtcNow.Subtract(graceWindow);
+            foreach (string file in Directory.EnumerateFiles(path))
+            {
+                if (!file.Contains("_generated")) continue;
+                if (keep.Contains(Path.GetFullPath(file))) continue;
+                if (File.GetLastWriteTimeUtc(file) > graceCutoff) continue;
+                try { File.Delete(file); } catch { }
+            }
+            foreach (string directory in Directory.EnumerateDirectories(path))
+            {
+                SweepOrphanedGeneratedAssets(directory, keepPaths, graceWindow);
             }
         }
 
